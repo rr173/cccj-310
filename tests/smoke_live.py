@@ -17,6 +17,39 @@ def check(label, cond, detail=""):
         failures.append(label)
 
 
+class ReplicaClient:
+    """Minimal edge-replica simulator.
+
+    Pulls the patch based on its *local* version, applies it whole only
+    because the base matches, "persists" it, and only then acknowledges.
+    """
+
+    def __init__(self, client, replica_id):
+        self.c = client
+        self.rid = replica_id
+        self.local_version = 0      # starts from the empty config
+        self.config = {}
+
+    def sync(self):
+        r = self.c.get(f"/replicas/{self.rid}/patch",
+                       params={"base_version": self.local_version})
+        assert r.status_code == 200, r.text
+        p = r.json()
+        assert p["replica_id"] == self.rid, "misdelivered patch: discard"
+        assert p["base_version"] == self.local_version, "base mismatch: discard"
+        for ch in p["changes"]:
+            if ch["op"] == "delete":
+                self.config.pop(ch["path"], None)
+            else:
+                self.config[ch["path"]] = ch["backend_id"]
+        self.local_version = p["target_version"]
+        # ... config persisted durably ... then report the ack
+        r = self.c.post(f"/replicas/{self.rid}/ack",
+                        json={"version": self.local_version})
+        assert r.status_code == 200, r.text
+        return p
+
+
 def main() -> int:
     c = httpx.Client(base_url=BASE, timeout=10)
 
@@ -139,6 +172,72 @@ def main() -> int:
           c.get("/resolve", params={"path": "/shop/pay/intl/eu"}).json()
           ["status"] == "unconfigured")
 
+    # ---- incremental distribution & safe backend decommission ----
+    r = c.post("/replicas", json={"name": "edge-1", "prefix": "/shop"})
+    check("admin registers replica edge-1", r.status_code == 201, r.text)
+    rid = r.json()["id"]
+    replica = ReplicaClient(c, rid)
+    p = replica.sync()
+    check("first pull starts from the empty version",
+          p["base_version"] == 0 and all(ch["op"] == "add" for ch in p["changes"]),
+          str(p["changes"]))
+    check("replica converged to the origin state",
+          replica.config == {"/shop/home": "be-shop-home",
+                             "/shop/new": "be-new"}, str(replica.config))
+
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/promo", "backend_id": "be-promo"})
+    check("platform publishes /shop/promo", r.status_code == 201, r.text)
+    p = replica.sync()
+    check("incremental add delivered",
+          p["changes"] == [{"op": "add", "path": "/shop/promo",
+                            "backend_id": "be-promo"}], str(p["changes"]))
+    c.request("DELETE", "/routes", params={"path": "/shop/promo"}, headers=H_PLAT)
+    p = replica.sync()
+    check("offline delivered as delete",
+          p["changes"] == [{"op": "delete", "path": "/shop/promo"}],
+          str(p["changes"]))
+    r = c.get(f"/replicas/{rid}/patch",
+              params={"base_version": replica.local_version - 1})
+    check("pull behind the acked position refused",
+          r.status_code == 409 and r.json()["error"] == "base_version_stale",
+          r.text)
+
+    # drain be-shop-home: existing route keeps resolving, new ones refused
+    r = c.post("/backends/drain", json={"backend_id": "be-shop-home"})
+    check("admin drains backend", r.status_code == 200
+          and r.json()["status"] == "draining", r.text)
+    check("existing route not interrupted",
+          c.get("/resolve", params={"path": "/shop/home"}).json()["backend_id"]
+          == "be-shop-home")
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/home2", "backend_id": "be-shop-home"})
+    check("no new routes to a draining backend",
+          r.status_code == 409 and r.json()["error"] == "backend_draining", r.text)
+    r = c.post("/backends/decommission", json={"backend_id": "be-shop-home"})
+    check("decommission blocked by the active route",
+          r.status_code == 409
+          and [x["path"] for x in r.json()["blocking_routes"]] == ["/shop/home"],
+          r.text)
+    c.request("DELETE", "/routes", params={"path": "/shop/home"}, headers=H_PLAT)
+    r = c.post("/backends/decommission", json={"backend_id": "be-shop-home"})
+    check("decommission blocked until the replica catches up",
+          r.status_code == 409
+          and any(b["replica_id"] == rid for b in r.json()["blocking_replicas"]),
+          r.text)
+    check("not marked decommissioned early",
+          c.get("/backends/status", params={"backend_id": "be-shop-home"})
+          .json()["status"] == "draining")
+    replica.sync()  # installs the delete, then acks
+    r = c.post("/backends/decommission", json={"backend_id": "be-shop-home"})
+    check("decommission completes once replicas caught up",
+          r.status_code == 200 and r.json()["status"] == "decommissioned", r.text)
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/home", "backend_id": "be-shop-home"})
+    check("decommissioned backend can never be republished",
+          r.status_code == 409 and r.json()["error"] == "backend_decommissioned",
+          r.text)
+
     # inspection endpoints
     scope = c.get(f"/teams/{plat}/scope").json()
     check("scope endpoint shows platform prefixes",
@@ -147,7 +246,8 @@ def main() -> int:
     check("audit trail covers all mutation types",
           {"team.create", "delegation.create", "delegation.revoke",
            "route.publish", "route.offline", "transfer.propose",
-           "transfer.confirm"} <= actions,
+           "transfer.confirm", "replica.register", "replica.ack",
+           "backend.drain", "backend.decommission"} <= actions,
           str(sorted(actions)))
 
     print()

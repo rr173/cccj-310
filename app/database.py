@@ -87,6 +87,43 @@ CREATE TABLE IF NOT EXISTS audit_log (
     details     TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- One row per committed change of the effective route set (publish /
+-- offline / revocation-driven offline).  ``snapshot`` is the complete
+-- active {path: backend_id} map *after* the mutation, written inside the
+-- same serialized transaction, so every version corresponds to exactly
+-- one complete committed state.  Version 0 is the implicit empty config.
+CREATE TABLE IF NOT EXISTS config_versions (
+    version     INTEGER PRIMARY KEY,
+    snapshot    TEXT NOT NULL,
+    cause       TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Edge replicas registered by the site admin.  Each replica subscribes to
+-- the exact routes under one fixed prefix (whole-segment rules, all
+-- teams).  ``acked_version`` is the replica's confirmation cursor: the
+-- newest config version it reports as persistently installed.  It only
+-- ever moves forward (duplicate / out-of-order acks are no-ops).
+CREATE TABLE IF NOT EXISTS replicas (
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE,
+    prefix         TEXT NOT NULL,
+    acked_version  INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    acked_at       TEXT
+);
+
+-- Backend lifecycle.  A backend without a row is implicitly 'active'.
+-- draining       -> existing routes keep resolving, new publishes refused
+-- decommissioned -> verified unreachable everywhere; can never be
+--                   published again.
+CREATE TABLE IF NOT EXISTS backends (
+    backend_id        TEXT PRIMARY KEY,
+    status            TEXT NOT NULL CHECK (status IN ('draining', 'decommissioned')),
+    draining_since    TEXT NOT NULL DEFAULT (datetime('now')),
+    decommissioned_at TEXT
+);
 """
 
 
@@ -122,6 +159,29 @@ def write_tx(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     conn = connect(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def read_tx(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
+    """Consistent read snapshot for multi-statement reads.
+
+    Patch computation and decommission previews issue several SELECTs; in
+    WAL mode a surrounding transaction pins them to one committed version,
+    so the result always corresponds to a complete state even while
+    writers commit concurrently.
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN")
         yield conn
         if conn.in_transaction:
             conn.execute("COMMIT")
@@ -192,4 +252,24 @@ def audit_dict(row: sqlite3.Row) -> dict:
         "actor": row["actor"],
         "details": row["details"],
         "created_at": row["created_at"],
+    }
+
+
+def replica_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "prefix": row["prefix"],
+        "acked_version": row["acked_version"],
+        "created_at": row["created_at"],
+        "acked_at": row["acked_at"],
+    }
+
+
+def backend_dict(row: sqlite3.Row) -> dict:
+    return {
+        "backend_id": row["backend_id"],
+        "status": row["status"],
+        "draining_since": row["draining_since"],
+        "decommissioned_at": row["decommissioned_at"],
     }

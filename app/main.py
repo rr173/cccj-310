@@ -15,14 +15,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import services
-from .database import connect, init_db, write_tx
+from .database import connect, init_db, read_tx, write_tx
 from .services import Actor, ServiceError
 
 app = FastAPI(
     title="Path Delegation & Route Management Service",
-    version="1.0.0",
+    version="1.1.0",
     description="Segment-aware path delegation tree with exact routes, "
-    "non-disruptive handovers and serialized writes (SQLite).",
+    "non-disruptive handovers, versioned incremental config distribution "
+    "to edge replicas and safe backend decommissioning (SQLite).",
 )
 
 
@@ -76,6 +77,19 @@ class TransferIn(BaseModel):
     delegation_id: int
     to_team_id: int
     note: str = ""
+
+
+class ReplicaIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    prefix: str = Field(min_length=1, examples=["/shop"])
+
+
+class AckIn(BaseModel):
+    version: int = Field(ge=0)
+
+
+class BackendIn(BaseModel):
+    backend_id: str = Field(min_length=1, max_length=200)
 
 
 # ----- health ------------------------------------------------------------
@@ -209,3 +223,77 @@ def cancel_transfer(
 def audit_trail(action: str | None = None, limit: int = 100) -> list[dict]:
     with connect() as conn:
         return services.audit_trail(conn, action=action, limit=limit)
+
+
+# ----- replicas: registration, incremental distribution, acks -------------
+
+@app.post("/replicas", status_code=201, tags=["replicas"])
+def register_replica(
+    body: ReplicaIn, actor: Actor = Depends(actor_dependency)
+) -> dict:
+    with write_tx() as conn:
+        return services.register_replica(conn, actor, body.name, body.prefix)
+
+
+@app.get("/replicas", tags=["replicas"])
+def list_replicas() -> list[dict]:
+    with read_tx() as conn:
+        return services.list_replicas(conn)
+
+
+@app.get("/replicas/{replica_id}", tags=["replicas"])
+def replica_detail(replica_id: int) -> dict:
+    with read_tx() as conn:
+        return services.replica_detail(conn, replica_id)
+
+
+@app.get("/replicas/{replica_id}/patch", tags=["replicas"])
+def pull_patch(replica_id: int, base_version: int) -> dict:
+    """Delta between *base_version* (0 = empty config) and the latest version.
+
+    Pulling is not acknowledging: it never moves the replica's cursor and
+    never waits for previous acks.  The response carries ``replica_id`` so
+    a recipient can detect a misdelivered patch.
+    """
+    with read_tx() as conn:
+        return services.pull_patch(conn, replica_id, base_version)
+
+
+@app.post("/replicas/{replica_id}/ack", tags=["replicas"])
+def ack_replica(replica_id: int, body: AckIn) -> dict:
+    with write_tx() as conn:
+        return services.ack_replica(conn, replica_id, body.version)
+
+
+@app.post("/replicas/{replica_id}/reset", tags=["replicas"])
+def reset_replica(replica_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    with write_tx() as conn:
+        return services.reset_replica(conn, actor, replica_id)
+
+
+# ----- backends: drain and safe decommission ------------------------------
+
+@app.post("/backends/drain", tags=["backends"])
+def drain_backend(body: BackendIn, actor: Actor = Depends(actor_dependency)) -> dict:
+    with write_tx() as conn:
+        return services.drain_backend(conn, actor, body.backend_id)
+
+
+@app.post("/backends/decommission", tags=["backends"])
+def decommission_backend(
+    body: BackendIn, actor: Actor = Depends(actor_dependency)
+) -> dict:
+    with write_tx() as conn:
+        return services.decommission_backend(conn, actor, body.backend_id)
+
+
+@app.get("/backends", tags=["backends"])
+def list_backends() -> list[dict]:
+    with read_tx() as conn:
+        return services.list_backends(conn)
+
+
+@app.get("/backends/status", tags=["backends"])
+def backend_status(backend_id: str) -> dict:
+    with read_tx() as conn:
+        return services.backend_status(conn, backend_id)
