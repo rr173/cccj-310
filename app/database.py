@@ -1,0 +1,195 @@
+"""SQLite schema, connection management and row (de)serialization.
+
+Every request opens its own short-lived connection.  Write transactions
+use ``BEGIN IMMEDIATE`` so that competing edits/confirms/revokes are
+serialized and access plus write authority always reflect one complete
+version.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from typing import Iterator
+
+DB_PATH = os.environ.get(
+    "ROUTER_DB", os.path.join(os.path.dirname(os.path.dirname(__file__)), "router.db")
+)
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS teams (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS delegations (
+    id          INTEGER PRIMARY KEY,
+    prefix      TEXT NOT NULL,
+    team_id     INTEGER NOT NULL REFERENCES teams(id),
+    parent_id   INTEGER REFERENCES delegations(id),
+    status      TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'revoked')),
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    revoked_at  TEXT
+);
+
+-- At most one active delegation per exact prefix (a revoked subtree may
+-- later be re-delegated, but it starts as a brand new delegation).
+CREATE UNIQUE INDEX IF NOT EXISTS ux_active_delegation
+    ON delegations(prefix) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS ix_delegation_parent ON delegations(parent_id);
+CREATE INDEX IF NOT EXISTS ix_delegation_team ON delegations(team_id);
+
+CREATE TABLE IF NOT EXISTS routes (
+    id             INTEGER PRIMARY KEY,
+    path           TEXT NOT NULL,
+    backend_id     TEXT NOT NULL,
+    delegation_id  INTEGER NOT NULL REFERENCES delegations(id),
+    status         TEXT NOT NULL DEFAULT 'active'
+                   CHECK (status IN ('active', 'offline')),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    offline_at     TEXT
+);
+
+-- At most one active route on an exact path; revoked/retired routes stay
+-- in the table as history and never come back to life.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_active_route
+    ON routes(path) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS ix_route_delegation ON routes(delegation_id);
+
+CREATE TABLE IF NOT EXISTS transfer_proposals (
+    id                 INTEGER PRIMARY KEY,
+    delegation_id      INTEGER NOT NULL REFERENCES delegations(id),
+    from_team_id       INTEGER NOT NULL REFERENCES teams(id),
+    to_team_id         INTEGER NOT NULL REFERENCES teams(id),
+    proposed_by_team   INTEGER REFERENCES teams(id),
+    routes_snapshot    TEXT NOT NULL,   -- JSON manifest
+    children_snapshot  TEXT NOT NULL,   -- JSON manifest
+    manifest_hash      TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (status IN ('pending', 'confirmed',
+                                         'superseded', 'cancelled')),
+    note               TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    confirmed_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_proposal_delegation
+    ON transfer_proposals(delegation_id);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    action      TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    details     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+
+def connect(db_path: str | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path or DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = FULL")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    # autocommit mode: transactions are always opened explicitly with
+    # BEGIN IMMEDIATE, so we never rely on statement-level implicit ones.
+    conn.isolation_level = None
+    return conn
+
+
+def init_db(db_path: str | None = None) -> None:
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def write_tx(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
+    """Serialize writers: the BEGIN IMMEDIATE lock is held until commit.
+
+    The yielded connection may be reused after a service-level rollback via
+    :meth:`sqlite3.Connection.execute` ``ROLLBACK``; subsequent statements
+    simply open a fresh autocommit/transaction context on the same connection.
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+# ----- row serializers ---------------------------------------------------
+
+def team_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"],
+        "created_at": row["created_at"],
+    }
+
+
+def delegation_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "prefix": row["prefix"],
+        "team_id": row["team_id"],
+        "parent_id": row["parent_id"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "revoked_at": row["revoked_at"],
+    }
+
+
+def route_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "path": row["path"],
+        "backend_id": row["backend_id"],
+        "delegation_id": row["delegation_id"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "offline_at": row["offline_at"],
+    }
+
+
+def proposal_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "delegation_id": row["delegation_id"],
+        "from_team_id": row["from_team_id"],
+        "to_team_id": row["to_team_id"],
+        "proposed_by_team": row["proposed_by_team"],
+        "routes_snapshot": row["routes_snapshot"],
+        "children_snapshot": row["children_snapshot"],
+        "manifest_hash": row["manifest_hash"],
+        "status": row["status"],
+        "note": row["note"],
+        "created_at": row["created_at"],
+        "confirmed_at": row["confirmed_at"],
+    }
+
+
+def audit_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "action": row["action"],
+        "actor": row["actor"],
+        "details": row["details"],
+        "created_at": row["created_at"],
+    }

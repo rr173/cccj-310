@@ -1,0 +1,162 @@
+"""Live-server smoke test for a full multi-team lifecycle.
+
+Usage: python3 smoke_live.py http://127.0.0.1:8077
+"""
+import sys
+
+import httpx
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8077"
+ADMIN = {}
+failures = []
+
+
+def check(label, cond, detail=""):
+    print(("PASS" if cond else "FAIL"), "-", label, detail)
+    if not cond:
+        failures.append(label)
+
+
+def main() -> int:
+    c = httpx.Client(base_url=BASE, timeout=10)
+
+    # teams
+    shop = c.post("/teams", json={"name": "shop"}).json()["id"]
+    pay = c.post("/teams", json={"name": "payments"}).json()["id"]
+    plat = c.post("/teams", json={"name": "platform"}).json()["id"]
+    H_SHOP = {"X-Actor-Team-Id": str(shop)}
+    H_PAY = {"X-Actor-Team-Id": str(pay)}
+    H_PLAT = {"X-Actor-Team-Id": str(plat)}
+
+    # top-level delegation /shop
+    r = c.post("/delegations", json={"prefix": "/shop", "team_id": shop})
+    check("admin delegates /shop to shop", r.status_code == 201, r.text)
+    d_shop = r.json()["id"]
+
+    # segment boundary
+    r = c.post("/delegations", json={"prefix": "/shopping", "team_id": plat})
+    check("/shopping coexists with /shop", r.status_code == 201, r.text)
+
+    # routes
+    r = c.post("/routes", headers=H_SHOP,
+               json={"path": "/shop/home", "backend_id": "be-shop-home"})
+    check("shop publishes exact route", r.status_code == 201, r.text)
+    r = c.post("/routes", headers=H_PAY,
+               json={"path": "/shop/pay", "backend_id": "be-pay"})
+    check("payments cannot write in /shop", r.status_code == 403, r.text)
+
+    # sub-delegation blocked while an active route sits inside the new space
+    r = c.post("/routes", headers=H_SHOP,
+               json={"path": "/shop/pay", "backend_id": "be-shop-pay"})
+    check("shop pre-publishes /shop/pay", r.status_code == 201, r.text)
+    r = c.post("/delegations", headers=H_SHOP,
+               json={"prefix": "/shop/pay", "team_id": pay})
+    check("sub-delegation rejected, route inside not offlined",
+          r.status_code == 409 and r.json()["error"] == "routes_must_be_offline",
+          r.text)
+    r = c.request("DELETE", "/routes", params={"path": "/shop/pay"}, headers=H_SHOP)
+    check("shop offlines /shop/pay", r.status_code == 200, r.text)
+    r = c.post("/delegations", headers=H_SHOP,
+               json={"prefix": "/shop/pay", "team_id": pay})
+    check("sub-delegation /shop/pay to payments", r.status_code == 201, r.text)
+    d_pay = r.json()["id"]
+    r = c.post("/routes", headers=H_PAY,
+               json={"path": "/shop/pay/checkout", "backend_id": "be-checkout"})
+    check("payments publishes in its own space", r.status_code == 201, r.text)
+
+    # resolution: exact only, no fallback
+    check("resolve /shop/home", c.get("/resolve", params={"path": "/shop/home"}).json()
+          ["backend_id"] == "be-shop-home")
+    check("resolve /shop/pay/checkout", c.get("/resolve",
+          params={"path": "/shop/pay/checkout"}).json()["backend_id"] == "be-checkout")
+    check("unconfigured has no parent fallback",
+          c.get("/resolve", params={"path": "/shop/pay"}).json()["status"] == "unconfigured")
+    check("/shopping not covered by /shop",
+          c.get("/resolve", params={"path": "/shopping/x"}).json()["status"]
+          == "unconfigured")
+
+    # nested sub-delegation
+    r = c.post("/delegations", headers=H_PAY,
+               json={"prefix": "/shop/pay/intl", "team_id": plat})
+    check("payments sub-delegates /shop/pay/intl", r.status_code == 201, r.text)
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/pay/intl/eu", "backend_id": "be-eu"})
+    check("platform publishes nested route", r.status_code == 201, r.text)
+
+    # handover /shop: shop -> platform, with manifest
+    r = c.post("/transfers",
+               json={"delegation_id": d_shop, "to_team_id": plat, "note": "reorg"})
+    check("admin proposes handover", r.status_code == 201, r.text)
+    pid = r.json()["id"]
+    import json
+    check("manifest lists direct child /shop/pay",
+          {x["prefix"] for x in json.loads(r.json()["children_snapshot"])}
+          == {"/shop/pay"})
+    r = c.post(f"/transfers/{pid}/confirm", headers=H_PLAT)
+    check("successor confirms handover", r.status_code == 200, r.text)
+
+    # uninterrupted visitors, preserved descendants, switched write rights
+    check("visitor traffic uninterrupted",
+          c.get("/resolve", params={"path": "/shop/home"}).json()["backend_id"]
+          == "be-shop-home")
+    check("descendant route untouched",
+          c.get("/resolve", params={"path": "/shop/pay/intl/eu"}).json()
+          ["backend_id"] == "be-eu")
+    r = c.post("/routes", headers=H_SHOP,
+               json={"path": "/shop/new", "backend_id": "x"})
+    check("old team lost write rights", r.status_code == 403)
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/new", "backend_id": "be-new"})
+    check("new team has write rights", r.status_code == 201, r.text)
+    pay_del = [d for d in c.get("/delegations").json()
+               if d["prefix"] == "/shop/pay"][0]
+    check("payments kept its sub-delegation",
+          pay_del["team_id"] == pay and pay_del["status"] == "active")
+
+    # stale proposal: propose then change a route
+    r = c.post("/transfers",
+               json={"delegation_id": d_pay, "to_team_id": plat})
+    check("propose payments handover", r.status_code == 201, r.text)
+    pid2 = r.json()["id"]
+    c.request("DELETE", "/routes",
+              params={"path": "/shop/pay/checkout"}, headers=H_PAY)
+    r = c.post(f"/transfers/{pid2}/confirm", headers=H_PLAT)
+    check("stale proposal rejected", r.status_code == 409, r.text)
+
+    # revoke /shop/pay: whole subtree down, no resurrection on re-delegation
+    r = c.delete(f"/delegations/{d_pay}")
+    check("admin revokes payments subtree", r.status_code == 200, r.text)
+    offlined = {x["path"] for x in r.json()["offlined_routes"]}
+    check("subtree routes offlined immediately",
+          offlined == {"/shop/pay/intl/eu"}, str(offlined))
+    check("revoked path unconfigured",
+          c.get("/resolve", params={"path": "/shop/pay/intl/eu"}).json()
+          ["status"] == "unconfigured")
+    r = c.post("/delegations", headers=H_PLAT,
+               json={"prefix": "/shop/pay", "team_id": pay})
+    check("re-delegation allowed", r.status_code == 201, r.text)
+    check("old routes not resurrected",
+          c.get("/resolve", params={"path": "/shop/pay/intl/eu"}).json()
+          ["status"] == "unconfigured")
+
+    # inspection endpoints
+    scope = c.get(f"/teams/{plat}/scope").json()
+    check("scope endpoint shows platform prefixes",
+          set(scope["active_prefixes"]) >= {"/shop", "/shopping"}, str(scope))
+    actions = {row["action"] for row in c.get("/audit", params={"limit": 100}).json()}
+    check("audit trail covers all mutation types",
+          {"team.create", "delegation.create", "delegation.revoke",
+           "route.publish", "route.offline", "transfer.propose",
+           "transfer.confirm"} <= actions,
+          str(sorted(actions)))
+
+    print()
+    if failures:
+        print(f"{len(failures)} FAILURE(S): {failures}")
+        return 1
+    print("ALL SMOKE CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
