@@ -124,6 +124,62 @@ CREATE TABLE IF NOT EXISTS backends (
     draining_since    TEXT NOT NULL DEFAULT (datetime('now')),
     decommissioned_at TEXT
 );
+
+-- Cross-path gray trials (origin-only; never part of config versions).
+-- A trial binds a group of the delegation's direct active exact routes to
+-- candidate backends.  ``ratio`` is the percentage of *new* sessions that
+-- are issued the candidate side; ``credential_ttl_seconds`` is the fixed
+-- validity every credential of this trial gets.  Closed trials
+-- (stopped/promoted/ended) stay as history and never come back.
+CREATE TABLE IF NOT EXISTS trials (
+    id                     INTEGER PRIMARY KEY,
+    delegation_id          INTEGER NOT NULL REFERENCES delegations(id),
+    team_id                INTEGER NOT NULL REFERENCES teams(id),
+    ratio                  INTEGER NOT NULL
+                           CHECK (ratio BETWEEN 0 AND 100),
+    credential_ttl_seconds INTEGER NOT NULL
+                           CHECK (credential_ttl_seconds > 0),
+    status                 TEXT NOT NULL DEFAULT 'active'
+                           CHECK (status IN ('active', 'stopped',
+                                             'promoted', 'ended')),
+    created_at             TEXT NOT NULL DEFAULT (datetime('now')),
+    closed_at              TEXT
+);
+
+-- At most one active trial per delegation.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_active_trial
+    ON trials(delegation_id) WHERE status = 'active';
+
+-- One row per trial path.  ``route_id`` pins the *original route row*:
+-- credentials resolve a path only while that exact row stays active, so an
+-- offline/revoked route is lost forever even if the path is republished.
+CREATE TABLE IF NOT EXISTS trial_paths (
+    id                INTEGER PRIMARY KEY,
+    trial_id          INTEGER NOT NULL REFERENCES trials(id),
+    path              TEXT NOT NULL,
+    route_id          INTEGER NOT NULL REFERENCES routes(id),
+    formal_backend    TEXT NOT NULL,
+    candidate_backend TEXT NOT NULL,
+    UNIQUE (trial_id, path)
+);
+CREATE INDEX IF NOT EXISTS ix_trial_path_route ON trial_paths(route_id);
+
+-- Issued session credentials.  ``targets`` is the immutable per-session
+-- snapshot {path: backend_id} of the side chosen at issuance; nothing that
+-- happens to the trial afterwards (ratio change, stop, promote, later
+-- trials) rewrites it.  ``expires_at`` is computed with the server clock.
+CREATE TABLE IF NOT EXISTS credentials (
+    id            INTEGER PRIMARY KEY,
+    token         TEXT NOT NULL UNIQUE,
+    trial_id      INTEGER NOT NULL REFERENCES trials(id),
+    delegation_id INTEGER NOT NULL,
+    side          TEXT NOT NULL CHECK (side IN ('formal', 'candidate')),
+    targets       TEXT NOT NULL,
+    issued_at     TEXT NOT NULL,
+    expires_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_credential_trial ON credentials(trial_id);
+CREATE INDEX IF NOT EXISTS ix_credential_expiry ON credentials(expires_at);
 """
 
 

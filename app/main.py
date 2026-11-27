@@ -20,10 +20,11 @@ from .services import Actor, ServiceError
 
 app = FastAPI(
     title="Path Delegation & Route Management Service",
-    version="1.1.0",
+    version="1.2.0",
     description="Segment-aware path delegation tree with exact routes, "
     "non-disruptive handovers, versioned incremental config distribution "
-    "to edge replicas and safe backend decommissioning (SQLite).",
+    "to edge replicas, safe backend decommissioning and origin-only "
+    "cross-path gray trials with session credentials (SQLite).",
 )
 
 
@@ -90,6 +91,22 @@ class AckIn(BaseModel):
 
 class BackendIn(BaseModel):
     backend_id: str = Field(min_length=1, max_length=200)
+
+
+class TrialEntryIn(BaseModel):
+    path: str = Field(min_length=1, examples=["/shop/cart"])
+    candidate_backend: str = Field(min_length=1, max_length=200)
+
+
+class TrialIn(BaseModel):
+    delegation_id: int
+    entries: list[TrialEntryIn] = Field(min_length=1, max_length=100)
+    ratio: int = Field(ge=0, le=100)
+    credential_ttl_seconds: int = Field(default=3600, gt=0, le=30 * 24 * 3600)
+
+
+class RatioIn(BaseModel):
+    ratio: int = Field(ge=0, le=100)
 
 
 # ----- health ------------------------------------------------------------
@@ -174,9 +191,15 @@ def list_routes(
 # ----- resolution --------------------------------------------------------
 
 @app.get("/resolve", tags=["resolution"])
-def resolve(path: str) -> dict:
-    with connect() as conn:
-        return services.resolve(conn, path)
+def resolve(path: str, credential: str | None = None) -> dict:
+    """Resolve a path, optionally with a session credential.
+
+    Without a credential the formal route set is used.  A presented
+    credential never falls back to plain resolution: invalid, expired,
+    non-covering or route-lost credentials yield their own statuses.
+    """
+    with read_tx() as conn:
+        return services.resolve(conn, path, credential)
 
 
 # ----- handovers ---------------------------------------------------------
@@ -297,3 +320,80 @@ def list_backends() -> list[dict]:
 def backend_status(backend_id: str) -> dict:
     with read_tx() as conn:
         return services.backend_status(conn, backend_id)
+
+
+# ----- trials: cross-path gray release (origin-only) ----------------------
+
+@app.post("/trials", status_code=201, tags=["trials"])
+def create_trial(body: TrialIn, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Start a gray trial over a group of the delegation's direct active
+    exact routes.  Trials are origin-only: edges keep receiving formal
+    routes only."""
+    with write_tx() as conn:
+        return services.create_trial(
+            conn,
+            actor,
+            body.delegation_id,
+            [(e.path, e.candidate_backend) for e in body.entries],
+            body.ratio,
+            body.credential_ttl_seconds,
+        )
+
+
+@app.get("/trials", tags=["trials"])
+def list_trials(
+    delegation_id: int | None = None, status: str | None = None
+) -> list[dict]:
+    with read_tx() as conn:
+        return services.list_trials(conn, delegation_id=delegation_id, status=status)
+
+
+@app.get("/trials/{trial_id}", tags=["trials"])
+def trial_detail(trial_id: int) -> dict:
+    with read_tx() as conn:
+        return services.trial_detail(conn, trial_id)
+
+
+@app.post("/trials/{trial_id}/ratio", tags=["trials"])
+def set_trial_ratio(
+    trial_id: int, body: RatioIn, actor: Actor = Depends(actor_dependency)
+) -> dict:
+    """Adjust the gray ratio for new sessions (issued credentials keep
+    their side, targets and validity)."""
+    with write_tx() as conn:
+        return services.set_trial_ratio(conn, actor, trial_id, body.ratio)
+
+
+@app.post("/trials/{trial_id}/stop", tags=["trials"])
+def stop_trial(trial_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Stop the trial: ends new issuance only; formal routes are untouched."""
+    with write_tx() as conn:
+        return services.stop_trial(conn, actor, trial_id)
+
+
+@app.post("/trials/{trial_id}/promote", tags=["trials"])
+def promote_trial(trial_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Promote the whole group's candidates to the formal routes as one
+    complete config change (one version, in-place retarget)."""
+    with write_tx() as conn:
+        return services.promote_trial(conn, actor, trial_id)
+
+
+@app.post("/trials/{trial_id}/credentials", status_code=201, tags=["trials"])
+def issue_credential(trial_id: int) -> dict:
+    """Visitor-facing: claim a session credential from an active trial.
+
+    No team identity is required.  One issuance picks the formal or the
+    candidate side for the whole session according to the current ratio
+    and snapshots that side's targets with the trial's fixed validity.
+    """
+    with write_tx() as conn:
+        return services.issue_credential(conn, trial_id)
+
+
+@app.get("/credentials/{token}", tags=["trials"])
+def credential_detail(token: str) -> dict:
+    """Inspect a credential: side, fixed expiry, snapshot targets, and which
+    paths are still effective vs permanently lost."""
+    with read_tx() as conn:
+        return services.credential_detail(conn, token)

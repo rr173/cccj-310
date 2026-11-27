@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 from typing import NamedTuple
 
@@ -352,6 +353,16 @@ def revoke_delegation(
     if parent is not None:
         _invalidate_pending(conn, parent["id"])
 
+    # Trials whose original routes vanish with the subtree end immediately.
+    ended_trials = _end_active_trials(
+        conn, route_ids=[r["id"] for r in route_rows],
+        cause="delegation_revoke", actor=actor,
+    )
+    for d in subtree:
+        ended_trials += _end_active_trials(
+            conn, delegation_id=d["id"], cause="delegation_revoke", actor=actor
+        )
+
     # Revocation-driven offlines are route deletions for replicas too:
     # they must surface as "delete" entries in pulled patches.
     version = _record_config_version(conn, "delegation.revoke") if route_rows else None
@@ -365,6 +376,7 @@ def revoke_delegation(
             "prefix": delegation["prefix"],
             "revoked_subtree": subtree_ids,
             "routes_offlined": [r["path"] for r in route_rows],
+            "ended_trials": ended_trials,
             "config_version": version,
         },
     )
@@ -460,6 +472,11 @@ def offline_route(conn: sqlite3.Connection, actor: Actor, raw_path: str) -> dict
     )
     version = _record_config_version(conn, "route.offline")
     _invalidate_pending(conn, owner["id"])
+    # An original route going offline ends any trial built on it; issued
+    # credentials keep whatever other paths are still served by live routes.
+    ended_trials = _end_active_trials(
+        conn, route_ids=[row["id"]], cause="route_offline", actor=actor
+    )
     _audit(
         conn,
         "route.offline",
@@ -469,6 +486,7 @@ def offline_route(conn: sqlite3.Connection, actor: Actor, raw_path: str) -> dict
             "path": path,
             "delegation_id": owner["id"],
             "config_version": version,
+            "ended_trials": ended_trials,
         },
     )
     return route_dict(
@@ -497,11 +515,17 @@ def list_routes(
 
 # ----- resolution --------------------------------------------------------
 
-def resolve(conn: sqlite3.Connection, raw_path: str) -> dict:
+def resolve(conn: sqlite3.Connection, raw_path: str, credential_token: str | None = None) -> dict:
     try:
         path = normalize(raw_path)
     except InvalidPath as exc:
         raise ServiceError(422, "invalid_path", str(exc))
+
+    if credential_token:
+        # A presented credential never falls back to plain resolution: the
+        # outcome is either the credential's snapshot target or a dedicated
+        # non-configured status.
+        return _resolve_with_credential(conn, path, credential_token)
 
     owner = _deepest_covering(active_delegations(conn), path)
     if owner is None:
@@ -530,6 +554,61 @@ def resolve(conn: sqlite3.Connection, raw_path: str) -> dict:
         "route_id": route["id"],
         "delegation_id": owner["id"],
         "managing_team_id": owner["team_id"],
+    }
+
+
+def _resolve_with_credential(conn: sqlite3.Connection, path: str, token: str) -> dict:
+    cred = conn.execute(
+        "SELECT * FROM credentials WHERE token = ?", (token,)
+    ).fetchone()
+    if cred is None:
+        return {
+            "path": path,
+            "status": "credential_invalid",
+            "reason": "unknown credential token",
+        }
+    now = conn.execute("SELECT datetime('now') AS now").fetchone()["now"]
+    if not cred["expires_at"] > now:
+        return {
+            "path": path,
+            "status": "credential_expired",
+            "credential_id": cred["id"],
+            "expired_at": cred["expires_at"],
+        }
+    targets = json.loads(cred["targets"])
+    if path not in targets:
+        return {
+            "path": path,
+            "status": "path_not_covered",
+            "credential_id": cred["id"],
+            "reason": "the credential's trial group does not cover this path",
+        }
+    route = conn.execute(
+        "SELECT r.status FROM trial_paths tp JOIN routes r ON r.id = tp.route_id "
+        "WHERE tp.trial_id = ? AND tp.path = ?",
+        (cred["trial_id"], path),
+    ).fetchone()
+    if route is None or route["status"] != "active":
+        # The original route row is gone (offline or revoked with its
+        # delegation).  The credential loses this path permanently; a later
+        # republication of the same path is a different row and never
+        # revives it.
+        return {
+            "path": path,
+            "status": "credential_path_lost",
+            "credential_id": cred["id"],
+            "reason": "the original route is offline; the credential has "
+            "lost this path permanently",
+        }
+    return {
+        "path": path,
+        "status": "configured",
+        "backend_id": targets[path],
+        "source": "credential",
+        "credential_id": cred["id"],
+        "trial_id": cred["trial_id"],
+        "side": cred["side"],
+        "expires_at": cred["expires_at"],
     }
 
 
@@ -687,6 +766,12 @@ def confirm_transfer(
         (proposal_id,),
     )
     _invalidate_pending(conn, delegation["id"])
+    # A handover ends any trial on the delegation; issued credentials are
+    # unaffected because their routes keep serving under the new team.
+    _end_active_trials(
+        conn, delegation_id=delegation["id"],
+        cause="delegation_handover", actor=actor,
+    )
     _audit(
         conn,
         "transfer.confirm",
@@ -1051,7 +1136,7 @@ def drain_backend(conn: sqlite3.Connection, actor: Actor, backend_id: str) -> di
 
 def _decommission_blockers(
     conn: sqlite3.Connection, backend_id: str
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[dict], list[dict], list[str]]:
     """What still prevents decommissioning *backend_id* right now.
 
     * ``blocking_routes``: active origin routes pointing at the backend.
@@ -1063,6 +1148,10 @@ def _decommission_blockers(
       that range, so the backend must be absent from *all* of them — not
       just from the latest one.  Replicas that never reported (``a = 0``)
       are checked from the very first version and never skipped.
+    * ``blocking_credential_paths``: paths that issued, unexpired session
+      credentials can still resolve to the backend.  Only the affected
+      paths are listed, never the credentials themselves.  A trial as
+      such never blocks — only live credentials do.
     """
     blocking_routes = [
         route_dict(r)
@@ -1102,7 +1191,9 @@ def _decommission_blockers(
                         "blocked_paths": sorted(bad_paths),
                     }
                 )
-    return blocking_routes, blocking_replicas
+    return blocking_routes, blocking_replicas, _credential_blocking_paths(
+        conn, backend_id
+    )
 
 
 def decommission_backend(
@@ -1132,17 +1223,21 @@ def decommission_backend(
             f"backend '{backend_id}' is already decommissioned",
         )
 
-    blocking_routes, blocking_replicas = _decommission_blockers(conn, backend_id)
-    if blocking_routes or blocking_replicas:
+    blocking_routes, blocking_replicas, blocking_cred_paths = _decommission_blockers(
+        conn, backend_id
+    )
+    if blocking_routes or blocking_replicas or blocking_cred_paths:
         raise ServiceError(
             409,
             "backend_in_use",
-            "backend is still reachable: resolve the blocking origin routes "
-            "and wait for the blocking replicas to acknowledge a version "
-            "that no longer contains it",
+            "backend is still reachable: resolve the blocking origin routes, "
+            "wait for the blocking replicas to acknowledge a version that no "
+            "longer contains it, and let the issued session credentials that "
+            "still resolve to it expire",
             extra={
                 "blocking_routes": blocking_routes,
                 "blocking_replicas": blocking_replicas,
+                "blocking_credential_paths": blocking_cred_paths,
             },
         )
 
@@ -1195,8 +1290,564 @@ def backend_status(conn: sqlite3.Connection, backend_id: str) -> dict:
         "active_routes": active_routes,
     }
     if row is not None and row["status"] == "draining":
-        blocking_routes, blocking_replicas = _decommission_blockers(conn, backend_id)
+        blocking_routes, blocking_replicas, blocking_cred_paths = (
+            _decommission_blockers(conn, backend_id)
+        )
         out["blocking_routes"] = blocking_routes
         out["blocking_replicas"] = blocking_replicas
-        out["decommission_ready"] = not (blocking_routes or blocking_replicas)
+        out["blocking_credential_paths"] = blocking_cred_paths
+        out["decommission_ready"] = not (
+            blocking_routes or blocking_replicas or blocking_cred_paths
+        )
     return out
+
+
+# ----- cross-path gray trials (origin-only) -------------------------------
+#
+# A trial binds a group of cooperating exact routes of one delegation to
+# candidate backends.  Trials never touch config versions: edge replicas
+# only ever receive formal routes.  Visitors claim session credentials from
+# an active trial; one issuance picks the formal or the candidate side for
+# the whole session and snapshots that side's targets.  An issued credential
+# keeps resolving (per its snapshot) until it expires or the *original route
+# row* goes offline — ratio changes, stops, promotions and later trials
+# never rewrite it.
+
+TRIAL_STATUSES = ("active", "stopped", "promoted", "ended")
+
+_VISITOR = Actor(team_id=None, is_admin=False, label="visitor")
+
+
+def _get_trial(conn: sqlite3.Connection, trial_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM trials WHERE id = ?", (trial_id,)).fetchone()
+    if row is None:
+        raise ServiceError(404, "trial_not_found", f"trial {trial_id} does not exist")
+    return row
+
+
+def _trial_entries(conn: sqlite3.Connection, trial_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM trial_paths WHERE trial_id = ? ORDER BY path", (trial_id,)
+    ).fetchall()
+
+
+def _trial_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "delegation_id": row["delegation_id"],
+        "team_id": row["team_id"],
+        "status": row["status"],
+        "ratio": row["ratio"],
+        "credential_ttl_seconds": row["credential_ttl_seconds"],
+        "entries": [
+            {
+                "path": e["path"],
+                "route_id": e["route_id"],
+                "formal_backend": e["formal_backend"],
+                "candidate_backend": e["candidate_backend"],
+            }
+            for e in _trial_entries(conn, row["id"])
+        ],
+        "created_at": row["created_at"],
+        "closed_at": row["closed_at"],
+    }
+
+
+def _assert_trial_operator(actor: Actor, delegation: sqlite3.Row) -> None:
+    if actor.is_admin or actor.team_id == delegation["team_id"]:
+        return
+    raise ServiceError(
+        403,
+        "forbidden",
+        "only the team managing the delegation's direct routes (or a site "
+        "admin) may operate trials on it",
+    )
+
+
+def _assert_trial_target_usable(
+    conn: sqlite3.Connection, backend_id: str, context: str
+) -> None:
+    """Trial start, credential issuance and promotion require every involved
+    target to be neither draining nor decommissioned."""
+    row = _get_backend(conn, backend_id)
+    if row is None:
+        return
+    if row["status"] == "decommissioned":
+        raise ServiceError(
+            409,
+            "backend_decommissioned",
+            f"backend '{backend_id}' is decommissioned and cannot be used "
+            f"as {context}",
+        )
+    raise ServiceError(
+        409,
+        "backend_draining",
+        f"backend '{backend_id}' is draining and cannot be used as {context}",
+    )
+
+
+def _end_active_trials(
+    conn: sqlite3.Connection,
+    *,
+    route_ids=(),
+    delegation_id: int | None = None,
+    cause: str,
+    actor: Actor,
+) -> list[int]:
+    """Auto-end active trials whose original routes disappeared or whose
+    delegation changed hands.
+
+    Ending only stops issuance/promotion; issued credentials are untouched
+    and keep resolving whichever of their paths are still served by live
+    routes.  Runs inside the caller's serialized write transaction, so the
+    trial state and the triggering change commit as one.
+    """
+    trial_ids: set[int] = set()
+    route_ids = list(route_ids)
+    if route_ids:
+        placeholders = ",".join("?" for _ in route_ids)
+        for r in conn.execute(
+            f"SELECT DISTINCT trial_id FROM trial_paths "
+            f"WHERE route_id IN ({placeholders})",
+            route_ids,
+        ).fetchall():
+            trial_ids.add(r["trial_id"])
+    if delegation_id is not None:
+        for r in conn.execute(
+            "SELECT id FROM trials WHERE delegation_id = ? AND status = 'active'",
+            (delegation_id,),
+        ).fetchall():
+            trial_ids.add(r["id"])
+    ended: list[int] = []
+    for tid in sorted(trial_ids):
+        cur = conn.execute(
+            "UPDATE trials SET status = 'ended', closed_at = datetime('now') "
+            "WHERE id = ? AND status = 'active'",
+            (tid,),
+        )
+        if cur.rowcount:
+            ended.append(tid)
+            _audit(conn, "trial.end", actor, {"trial_id": tid, "cause": cause})
+    return ended
+
+
+def create_trial(
+    conn: sqlite3.Connection,
+    actor: Actor,
+    delegation_id: int,
+    entries: list[tuple[str, str]],
+    ratio: int,
+    credential_ttl_seconds: int,
+) -> dict:
+    """Start a gray trial over a group of the delegation's direct routes."""
+    delegation = get_delegation(conn, delegation_id)
+    if delegation["status"] != "active":
+        raise ServiceError(
+            409, "delegation_revoked", "cannot start a trial on a revoked delegation"
+        )
+    _assert_trial_operator(actor, delegation)
+    if not 0 <= ratio <= 100:
+        raise ServiceError(
+            422, "invalid_ratio", "ratio must be an integer between 0 and 100"
+        )
+    if credential_ttl_seconds <= 0:
+        raise ServiceError(
+            422, "invalid_ttl", "credential_ttl_seconds must be a positive integer"
+        )
+    if not entries:
+        raise ServiceError(
+            422, "invalid_entries", "a trial group needs at least one path"
+        )
+    if len(entries) > 100:
+        raise ServiceError(
+            422, "invalid_entries", "a trial group covers at most 100 paths"
+        )
+
+    normalized: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_path, raw_candidate in entries:
+        try:
+            path = normalize(raw_path)
+        except InvalidPath as exc:
+            raise ServiceError(422, "invalid_path", str(exc))
+        candidate = (raw_candidate or "").strip()
+        if not candidate or len(candidate) > 200:
+            raise ServiceError(
+                422, "invalid_backend",
+                "candidate_backend must be a non-empty string (<=200 chars)",
+            )
+        if path in seen:
+            raise ServiceError(
+                422, "duplicate_path", f"duplicate path in the trial group: {path}"
+            )
+        seen.add(path)
+        normalized.append((path, candidate))
+
+    # Every path must be an active exact route directly managed by *this*
+    # delegation (a sub-delegation's route is not the operator's to trial).
+    routes: dict[str, sqlite3.Row] = {}
+    bad: list[str] = []
+    for path, _ in normalized:
+        route = conn.execute(
+            "SELECT * FROM routes WHERE path = ? AND status = 'active'", (path,)
+        ).fetchone()
+        if route is None or route["delegation_id"] != delegation["id"]:
+            bad.append(path)
+        else:
+            routes[path] = route
+    if bad:
+        raise ServiceError(
+            409,
+            "not_direct_active_routes",
+            "every trial path must be an active exact route directly managed "
+            "by this delegation; offending: " + ", ".join(sorted(bad)),
+            extra={"paths": sorted(bad)},
+        )
+
+    # At trial start every target on both sides must be neither drained nor
+    # decommissioned.
+    for path, candidate in normalized:
+        _assert_trial_target_usable(
+            conn, routes[path]["backend_id"], "a trial target (formal side)"
+        )
+        _assert_trial_target_usable(conn, candidate, "a trial target (candidate side)")
+
+    existing = conn.execute(
+        "SELECT 1 FROM trials WHERE delegation_id = ? AND status = 'active'",
+        (delegation["id"],),
+    ).fetchone()
+    if existing:
+        raise ServiceError(
+            409, "trial_active_exists",
+            "this delegation already has an active trial; stop, promote or "
+            "end it before starting another",
+        )
+
+    cur = conn.execute(
+        "INSERT INTO trials (delegation_id, team_id, ratio, credential_ttl_seconds) "
+        "VALUES (?, ?, ?, ?)",
+        (delegation["id"], delegation["team_id"], ratio, credential_ttl_seconds),
+    )
+    trial_id = cur.lastrowid
+    for path, candidate in normalized:
+        route = routes[path]
+        conn.execute(
+            "INSERT INTO trial_paths "
+            "(trial_id, path, route_id, formal_backend, candidate_backend) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (trial_id, path, route["id"], route["backend_id"], candidate),
+        )
+    _audit(
+        conn,
+        "trial.create",
+        actor,
+        {
+            "trial_id": trial_id,
+            "delegation_id": delegation["id"],
+            "ratio": ratio,
+            "credential_ttl_seconds": credential_ttl_seconds,
+            "entries": [
+                {
+                    "path": path,
+                    "formal_backend": routes[path]["backend_id"],
+                    "candidate_backend": candidate,
+                }
+                for path, candidate in normalized
+            ],
+        },
+    )
+    return _trial_dict(conn, _get_trial(conn, trial_id))
+
+
+def list_trials(
+    conn: sqlite3.Connection,
+    delegation_id: int | None = None,
+    status: str | None = None,
+) -> list[dict]:
+    sql = "SELECT * FROM trials WHERE 1=1"
+    params: list = []
+    if delegation_id is not None:
+        sql += " AND delegation_id = ?"
+        params.append(delegation_id)
+    if status is not None:
+        if status not in TRIAL_STATUSES:
+            raise ServiceError(422, "invalid_status", "unknown trial status")
+        sql += " AND status = ?"
+        params.append(status)
+    sql += " ORDER BY id DESC"
+    return [_trial_dict(conn, r) for r in conn.execute(sql, params).fetchall()]
+
+
+def trial_detail(conn: sqlite3.Connection, trial_id: int) -> dict:
+    trial = _get_trial(conn, trial_id)
+    out = _trial_dict(conn, trial)
+    out["credential_count"] = conn.execute(
+        "SELECT COUNT(*) AS n FROM credentials WHERE trial_id = ?", (trial_id,)
+    ).fetchone()["n"]
+    return out
+
+
+def _get_operable_trial(
+    conn: sqlite3.Connection, actor: Actor, trial_id: int
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    trial = _get_trial(conn, trial_id)
+    delegation = get_delegation(conn, trial["delegation_id"])
+    _assert_trial_operator(actor, delegation)
+    if trial["status"] != "active":
+        raise ServiceError(
+            409, "trial_not_active",
+            f"trial is {trial['status']}; only an active trial accepts this "
+            "operation",
+        )
+    return trial, delegation
+
+
+def set_trial_ratio(
+    conn: sqlite3.Connection, actor: Actor, trial_id: int, ratio: int
+) -> dict:
+    """Adjust the gray ratio for *new* sessions; issued credentials are
+    never rewritten."""
+    trial, _ = _get_operable_trial(conn, actor, trial_id)
+    if not 0 <= ratio <= 100:
+        raise ServiceError(
+            422, "invalid_ratio", "ratio must be an integer between 0 and 100"
+        )
+    conn.execute("UPDATE trials SET ratio = ? WHERE id = ?", (ratio, trial_id))
+    _audit(conn, "trial.ratio", actor, {"trial_id": trial_id, "ratio": ratio})
+    return _trial_dict(conn, _get_trial(conn, trial_id))
+
+
+def stop_trial(conn: sqlite3.Connection, actor: Actor, trial_id: int) -> dict:
+    """Stop the trial: ends new issuance only, formal routes are untouched
+    and issued credentials keep their targets and validity."""
+    trial, delegation = _get_operable_trial(conn, actor, trial_id)
+    conn.execute(
+        "UPDATE trials SET status = 'stopped', closed_at = datetime('now') "
+        "WHERE id = ?",
+        (trial_id,),
+    )
+    _audit(
+        conn, "trial.stop", actor,
+        {"trial_id": trial_id, "delegation_id": delegation["id"]},
+    )
+    return _trial_dict(conn, _get_trial(conn, trial_id))
+
+
+def promote_trial(conn: sqlite3.Connection, actor: Actor, trial_id: int) -> dict:
+    """Promote the whole group's candidates to the formal routes in one go.
+
+    The active routes are re-pointed in place (never offline-then-publish),
+    exactly one config version is recorded, and pending handover proposals
+    based on the old targets are voided — all inside this one serialized
+    transaction, so neither the origin nor any edge can observe half of the
+    group updated.
+    """
+    trial, delegation = _get_operable_trial(conn, actor, trial_id)
+    entries = _trial_entries(conn, trial_id)
+
+    # Defensive: the delegation and every original route must still be
+    # alive (the offline/revoke hooks normally end the trial already).
+    dead: list[str] = []
+    if delegation["status"] != "active":
+        dead = [e["path"] for e in entries]
+    else:
+        for e in entries:
+            route = conn.execute(
+                "SELECT status FROM routes WHERE id = ?", (e["route_id"],)
+            ).fetchone()
+            if route is None or route["status"] != "active":
+                dead.append(e["path"])
+    if dead:
+        _end_active_trials(
+            conn, delegation_id=delegation["id"], cause="route_offline", actor=actor
+        )
+        raise ServiceError(
+            409, "trial_not_active",
+            "original route(s) went offline; the trial has ended and cannot "
+            "be promoted",
+            extra={"paths": sorted(dead)},
+        )
+
+    # The whole group's candidates must still be usable.  The formal side is
+    # deliberately *not* checked: migrating away from a drained formal
+    # backend is exactly what promotion is for.
+    for e in entries:
+        _assert_trial_target_usable(
+            conn, e["candidate_backend"], "a promotion target"
+        )
+
+    for e in entries:
+        conn.execute(
+            "UPDATE routes SET backend_id = ? WHERE id = ? AND status = 'active'",
+            (e["candidate_backend"], e["route_id"]),
+        )
+    version = _record_config_version(conn, "trial.promote")
+    # Pending handovers were proposed against the old targets: void them.
+    _invalidate_pending(conn, delegation["id"])
+    conn.execute(
+        "UPDATE trials SET status = 'promoted', closed_at = datetime('now') "
+        "WHERE id = ?",
+        (trial_id,),
+    )
+    _audit(
+        conn,
+        "trial.promote",
+        actor,
+        {
+            "trial_id": trial_id,
+            "delegation_id": delegation["id"],
+            "paths": [e["path"] for e in entries],
+            "config_version": version,
+        },
+    )
+    return {
+        **_trial_dict(conn, _get_trial(conn, trial_id)),
+        "config_version": version,
+    }
+
+
+def issue_credential(conn: sqlite3.Connection, trial_id: int) -> dict:
+    """Visitor-facing: claim a session credential from an active trial.
+
+    One issuance picks the formal or the candidate side for the *whole*
+    session (ratio 0 always formal, 100 always candidate) and snapshots that
+    side's current targets; the credential gets the trial's fixed validity
+    counted from the server clock.
+    """
+    trial = _get_trial(conn, trial_id)
+    if trial["status"] != "active":
+        raise ServiceError(
+            409, "trial_not_active",
+            f"trial is {trial['status']}; it no longer issues credentials",
+        )
+    delegation = get_delegation(conn, trial["delegation_id"])
+    entries = _trial_entries(conn, trial_id)
+
+    formal_targets: dict[str, str] = {}
+    dead: list[str] = []
+    for e in entries:
+        route = conn.execute(
+            "SELECT status, backend_id FROM routes WHERE id = ?", (e["route_id"],)
+        ).fetchone()
+        if delegation["status"] != "active" or route is None or route["status"] != "active":
+            dead.append(e["path"])
+        else:
+            formal_targets[e["path"]] = route["backend_id"]
+    if dead:
+        _end_active_trials(
+            conn, delegation_id=delegation["id"],
+            cause="route_offline", actor=_VISITOR,
+        )
+        raise ServiceError(
+            409, "trial_not_active",
+            "an original route went offline; the trial has ended and no "
+            "longer issues credentials",
+            extra={"paths": sorted(dead)},
+        )
+
+    # At issuance every target on both sides must be neither drained nor
+    # decommissioned.
+    for e in entries:
+        _assert_trial_target_usable(
+            conn, formal_targets[e["path"]], "a session target (formal side)"
+        )
+        _assert_trial_target_usable(
+            conn, e["candidate_backend"], "a session target (candidate side)"
+        )
+
+    side = "candidate" if secrets.randbelow(100) < trial["ratio"] else "formal"
+    targets = {
+        e["path"]: e["candidate_backend"] if side == "candidate"
+        else formal_targets[e["path"]]
+        for e in entries
+    }
+    token = secrets.token_urlsafe(32)
+    cur = conn.execute(
+        "INSERT INTO credentials "
+        "(token, trial_id, delegation_id, side, targets, issued_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now', ?))",
+        (
+            token,
+            trial_id,
+            delegation["id"],
+            side,
+            json.dumps(targets, sort_keys=True),
+            f"+{trial['credential_ttl_seconds']} seconds",
+        ),
+    )
+    _audit(
+        conn, "credential.issue", _VISITOR,
+        {"credential_id": cur.lastrowid, "trial_id": trial_id, "side": side},
+    )
+    row = conn.execute(
+        "SELECT * FROM credentials WHERE id = ?", (cur.lastrowid,)
+    ).fetchone()
+    return {
+        "token": token,
+        "credential_id": row["id"],
+        "trial_id": trial_id,
+        "side": side,
+        "targets": targets,
+        "issued_at": row["issued_at"],
+        "expires_at": row["expires_at"],
+    }
+
+
+def credential_detail(conn: sqlite3.Connection, token: str) -> dict:
+    cred = conn.execute(
+        "SELECT * FROM credentials WHERE token = ?", (token,)
+    ).fetchone()
+    if cred is None:
+        raise ServiceError(
+            404, "credential_not_found", "unknown credential token"
+        )
+    targets = json.loads(cred["targets"])
+    now = conn.execute("SELECT datetime('now') AS now").fetchone()["now"]
+    live_rows = {
+        r["path"]: r["route_status"]
+        for r in conn.execute(
+            "SELECT tp.path, r.status AS route_status FROM trial_paths tp "
+            "JOIN routes r ON r.id = tp.route_id WHERE tp.trial_id = ?",
+            (cred["trial_id"],),
+        ).fetchall()
+    }
+    effective = {
+        path: backend
+        for path, backend in sorted(targets.items())
+        if live_rows.get(path) == "active"
+    }
+    return {
+        "credential_id": cred["id"],
+        "trial_id": cred["trial_id"],
+        "delegation_id": cred["delegation_id"],
+        "side": cred["side"],
+        "issued_at": cred["issued_at"],
+        "expires_at": cred["expires_at"],
+        "expired": not cred["expires_at"] > now,
+        "targets": targets,
+        "effective_paths": effective,
+        "lost_paths": sorted(set(targets) - set(effective)),
+    }
+
+
+def _credential_blocking_paths(conn: sqlite3.Connection, backend_id: str) -> list[str]:
+    """Paths that issued, unexpired credentials can still resolve to
+    *backend_id*.
+
+    A credential resolves a path only while the original route row stays
+    active, so only those paths block decommissioning.  Only paths are
+    reported — never the credentials themselves — and a trial without such
+    credentials does not block anything.
+    """
+    rows = conn.execute(
+        "SELECT c.targets, tp.path FROM credentials c "
+        "JOIN trial_paths tp ON tp.trial_id = c.trial_id "
+        "JOIN routes r ON r.id = tp.route_id "
+        "WHERE c.expires_at > datetime('now') AND r.status = 'active'"
+    ).fetchall()
+    paths: set[str] = set()
+    for row in rows:
+        targets = json.loads(row["targets"])
+        if targets.get(row["path"]) == backend_id:
+            paths.add(row["path"])
+    return sorted(paths)

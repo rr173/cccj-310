@@ -49,10 +49,32 @@
     （`decommission`）需同时满足：① 源站没有活跃路由指向它；② 对每个副本，
     其仍可能安装或再安装的版本区间 `[acked_version, 最新版本]` 内，没有任何
     版本在其前缀下包含该后端——未确认的已发版本不限于最近一次，一直没回报
-    的副本按版本 0 起算、绝不忽略。检查与标记在同一个串行写事务内原子完成；
-    未满足时返回 409 及 `blocking_routes`、`blocking_replicas`，状态保持
-    `draining`，绝不提前标记。已下线的标识永远不得重新发布。登记、版本、
-    确认与下线状态全部落库（SQLite），服务重启后保留。
+    的副本按版本 0 起算、绝不忽略；③ 没有**已签发且未过期**的会话凭据仍能
+    解析到该后端（见规则 12；响应以 `blocking_credential_paths` 列出受阻
+    路径，不列具体凭据）。检查与标记在同一个串行写事务内原子完成；
+    未满足时返回 409 及 `blocking_routes`、`blocking_replicas`、
+    `blocking_credential_paths`，状态保持 `draining`，绝不提前标记。已下线
+    的标识永远不得重新发布。登记、版本、确认与下线状态全部落库（SQLite），
+    服务重启后保留。
+12. **跨路径灰度试运行（限源站）**：能管理某委托直属路由的操作者（受托团队
+    或管理员）可选该委托下一组**现役精确路由**，为每条登记一个候选后端，
+    开启一次试运行并随时调整**新会话**的灰度比例（候选侧百分比 0–100）。
+    同一委托同时最多一组 `active` 试运行；试运行不产生配置版本，边缘副本
+    永远只收到正式路由。访客向试运行领取**有固定期限**（创建时设定）的会话
+    凭据：一次签发按当前比例为**整个会话**选定正式侧或候选侧（0% 只选正式
+    侧、100% 只选候选侧），并快照该侧在组内各路径的目标。调比例、停止、
+    转正或后续试运行都不改写已发凭据的目标与期限。凭据解析只认签发时的
+    **原路由行**：该路由下线或随委托撤销而消失，凭据立即永久失去这条路径
+    （同路径重新发布也不恢复）；无效、过期或不覆盖该路径的凭据返回各自的
+    专用状态，**绝不回退成普通解析**。停止只结束新签发，不动正式路由；
+    **转正**把全组候选**就地改写**为现役路由的目标（不是下线再发布）——
+    同一事务内恰好产生一个配置版本，源站与边缘都不会看到半组更新，同时
+    作废基于旧目标的待确认移交。委托换任或任一原路由下线会立即结束试运
+    行（不可再签发/转正，已发凭据中仍在役的路径不受影响）。开始与签发时
+    两侧所有目标都必须未排空且未下线；转正只检查组内候选仍可用（允许从
+    已排空的正式后端迁出）；排空不影响已发凭据。签发、转正、撤销与后端
+    状态变更都在串行写事务内完成，凭据与正式配置永远不依赖未提交状态；
+    试运行与凭据全部落库，重启后保持效力。
 
 ## 目录结构
 
@@ -63,7 +85,7 @@ app/
   services.py    # 全部业务规则（委托/路由/移交/撤销/解析/审计）
   main.py        # FastAPI 装配、鉴权与端点
 tests/
-  test_api.py    # 24 个端到端规则测试（含增量下发、安全下线与并发）
+  test_api.py    # 34 个端到端规则测试（含增量下发、安全下线、灰度试运行与并发）
   smoke_live.py  # 针对真实 uvicorn 进程的全生命周期冒烟脚本
 run.sh           # 本地启动脚本
 ```
@@ -110,8 +132,16 @@ ROUTER_DB=/tmp/x.db PORT=9000 ./run.sh
 | `POST /replicas/{id}/ack` | 副本持久化安装后回报确认（体：`version`；单调、幂等、按副本隔离） |
 | `POST /replicas/{id}/reset` | 管理员重置确认游标（抹盘副本重新引导用） |
 | `POST /backends/drain` | 管理员将后端置为排空（体：`backend_id`；已有路由不中断，禁止新发布） |
-| `POST /backends/decommission` | 原子校验并完成下线；未满足时 409 返回 `blocking_routes` / `blocking_replicas` |
+| `POST /backends/decommission` | 原子校验并完成下线；未满足时 409 返回 `blocking_routes` / `blocking_replicas` / `blocking_credential_paths` |
 | `GET /backends` / `GET /backends/status?backend_id=` | 后端生命周期列表 / 详情（含下线阻挡预览） |
+| `POST /trials` | 开启跨路径试运行（体：`delegation_id`, `entries[{path, candidate_backend}]`, `ratio`, `credential_ttl_seconds`；限源站，不产生配置版本） |
+| `GET /trials?delegation_id=&status=` / `GET /trials/{id}` | 试运行列表 / 详情（含条目与已发凭据数） |
+| `POST /trials/{id}/ratio` | 调整新会话的灰度比例（0–100；不影响已发凭据） |
+| `POST /trials/{id}/stop` | 停止试运行：只结束新签发，不修改正式路由 |
+| `POST /trials/{id}/promote` | 全组候选一次转正：就地改写现役路由目标，恰好一个配置版本，作废旧目标的待确认移交 |
+| `POST /trials/{id}/credentials` | **访客领取会话凭据**（无需身份头）：按当前比例为整个会话选定一侧并快照目标，固定期限 |
+| `GET /credentials/{token}` | 凭据详情：侧别、期限、快照目标、仍有效路径 / 已永久失去路径 |
+| `GET /resolve?path=&credential=` | 带凭据解析：命中返回签发时该侧目标；无效/过期/不覆盖/路径已失分别返回 `credential_invalid` / `credential_expired` / `path_not_covered` / `credential_path_lost`，绝不回退普通解析 |
 
 ### 典型流程
 
@@ -158,24 +188,63 @@ curl -s localhost:8080/backends/decommission -d '{"backend_id":"cart-backend-v3"
 # 此后该标识永远不得重新发布（backend_decommissioned）
 ```
 
+### 跨路径灰度试运行流程
+
+```bash
+# 团队为 /shop 下互相配合的一组页面接口开启试运行（购物车 + 结算）
+curl -s localhost:8080/trials -H 'X-Actor-Team-Id: 1' -H 'Content-Type: application/json' -d '{
+  "delegation_id": 1,
+  "entries": [{"path": "/shop/cart", "candidate_backend": "cart-v4"},
+              {"path": "/shop/checkout", "candidate_backend": "checkout-v4"}],
+  "ratio": 10, "credential_ttl_seconds": 3600}'        # -> id=1, status=active
+# 同一委托同时只能有一组 active 试运行（trial_active_exists）
+
+# 访客领取会话凭据：一次签发为整个会话选定一侧并快照整组目标
+curl -s -X POST localhost:8080/trials/1/credentials
+# -> {"token":"...","side":"candidate","targets":{"/shop/cart":"cart-v4",
+#      "/shop/checkout":"checkout-v4"},"expires_at":"..."}
+
+# 带凭据解析：整个会话一致地走同一侧；无凭据照常走正式路由
+curl -s 'localhost:8080/resolve?path=/shop/cart&credential=<token>'
+# -> {"status":"configured","backend_id":"cart-v4","source":"credential", ...}
+curl -s 'localhost:8080/resolve?path=/shop/cart&credential=bogus'
+# -> {"status":"credential_invalid", ...}   （无效凭据绝不回退成普通解析）
+
+# 灰度过程中：调比例只影响新签发；边缘副本始终只收到正式路由
+curl -s -X POST localhost:8080/trials/1/ratio -H 'X-Actor-Team-Id: 1' \
+  -H 'Content-Type: application/json' -d '{"ratio": 50}'
+
+# 全组一次转正：就地改写正式目标，恰好一个配置版本，边缘一次收齐
+curl -s -X POST localhost:8080/trials/1/promote -H 'X-Actor-Team-Id: 1'
+# -> {"status":"promoted","config_version":N, ...}
+# 已发凭据仍按签发时的快照解析，直到过期或原路由下线；
+# 因此旧后端在凭据未过期前无法完成下线：
+curl -s localhost:8080/backends/decommission -H 'Content-Type: application/json' \
+  -d '{"backend_id": "cart-v3"}'
+# -> 409 {"blocking_credential_paths":["/shop/cart"], ...}
+```
+
 ## 测试
 
 ```bash
-PYTHONPATH=.vendor python3 -I tests/test_api.py          # 24 项规则/并发测试
+PYTHONPATH=.vendor python3 -I tests/test_api.py          # 34 项规则/并发测试
 PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起服务
 ```
 
 ## 本地验证上述接口
 
 1. **规则与并发测试**（内存级，覆盖增量补丁精确性、确认游标、排空/下线阻挡、
-   未确认中间版本、重启保留、并发下拉/确认/发布/撤销时的下线原子性）：
+   未确认中间版本、重启保留、并发下拉/确认/发布/撤销时的下线原子性，以及
+   灰度试运行的签发一致性、转正原子性、凭据不失效/不回退、凭据阻挡下线）：
 
    ```bash
    PYTHONPATH=.vendor python3 -I tests/test_api.py
    ```
 
 2. **真实进程冒烟**（完整生命周期：登记副本 → 空基线首拉 → 增量补丁 → 确认 →
-   排空 → 阻挡 → 副本追平 → 下线完成 → 禁止再发布）：
+   排空 → 阻挡 → 副本追平 → 下线完成 → 禁止再发布；以及试运行创建 → 访客
+   领取凭据 → 调比例 → 凭据解析/不回退 → 转正一次下发 → 旧后端被未过期
+   凭据阻挡下线）：
 
    ```bash
    ROUTER_DB=/tmp/demo.db PORT=8077 ./run.sh &            # 用全新库文件
@@ -189,10 +258,12 @@ PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起�
    curl -s localhost:8077/replicas/1                       # acked_version 保留
    curl -s 'localhost:8077/backends/status?backend_id=be-shop-home'   # 仍 decommissioned
    curl -s 'localhost:8077/replicas/1/patch?base_version=0'           # 版本历史保留
+   curl -s localhost:8077/trials/1                         # 试运行状态保留（promoted）
+   curl -s 'localhost:8077/backends/status?backend_id=cart-v1'        # 仍被未过期凭据阻挡
    ```
 
-4. **交互式文档**：`http://127.0.0.1:8080/docs` 中 `replicas` 与 `backends`
-   两组标签下可直接调用全部新接口。
+4. **交互式文档**：`http://127.0.0.1:8080/docs` 中 `replicas`、`backends`
+   与 `trials` 标签下可直接调用全部新接口。
 
 ## 关键设计取舍
 
@@ -213,3 +284,14 @@ PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起�
   不可见），因此只有整个区间都不含该后端才允许下线；这也天然覆盖了"一直
   没回报的副本"（区间为 `[0, 最新版本]`）。检查与标记在同一 `BEGIN
   IMMEDIATE` 事务内完成，并发拉取/确认/发布/撤销不会使结论对应到半个状态。
+- **凭据即快照**：会话凭据在签发事务内固化整组目标与固定期限（服务端时钟
+  计算 `expires_at`），之后试运行调比例、停止、转正乃至新一轮试运行都与
+  它无关；凭据解析只额外校验"原路由行仍在役"（`trial_paths.route_id`
+  对应行的状态），因此路由下线/委托撤销立即生效、同路径重新发布绝不复活，
+  而转正（就地改目标、路由行不变）不会打断已发会话。
+- **试运行不进版本流**：`trials`/`trial_paths`/`credentials` 与配置版本
+  完全分离，边缘补丁永远只含正式路由；转正在同一事务内就地 `UPDATE` 全组
+  路由目标并只记录一个版本，源站与边缘看到的都是全量切换。
+- **结束即终态**：`ux_active_trial` 部分唯一索引保证同委托最多一组
+  `active`；原路由下线、委托撤销、换任确认都在各自的写事务内把试运行置为
+  `ended`（只关签发与转正，不动已发凭据），与触发变更同生同灭。

@@ -238,6 +238,84 @@ def main() -> int:
           r.status_code == 409 and r.json()["error"] == "backend_decommissioned",
           r.text)
 
+    # ---- cross-path gray release (origin-only trials) ----
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/cart", "backend_id": "cart-v1"})
+    check("platform publishes /shop/cart", r.status_code == 201, r.text)
+    r = c.post("/routes", headers=H_PLAT,
+               json={"path": "/shop/checkout", "backend_id": "checkout-v1"})
+    check("platform publishes /shop/checkout", r.status_code == 201, r.text)
+    replica.sync()  # edge installs the two formal routes
+
+    r = c.post("/trials", headers=H_PLAT, json={
+        "delegation_id": d_shop,
+        "entries": [{"path": "/shop/cart", "candidate_backend": "cart-v2"},
+                    {"path": "/shop/checkout", "candidate_backend": "checkout-v2"}],
+        "ratio": 0, "credential_ttl_seconds": 3600})
+    check("trial created over the /shop group", r.status_code == 201, r.text)
+    tid = r.json()["id"]
+    r = c.post("/trials", headers=H_PLAT, json={
+        "delegation_id": d_shop,
+        "entries": [{"path": "/shop/cart", "candidate_backend": "cart-v3"}],
+        "ratio": 10, "credential_ttl_seconds": 60})
+    check("second active trial on the same delegation refused",
+          r.status_code == 409 and r.json()["error"] == "trial_active_exists",
+          r.text)
+    cred_formal = c.post(f"/trials/{tid}/credentials").json()
+    check("ratio 0 issues the formal side",
+          cred_formal["side"] == "formal"
+          and cred_formal["targets"]["/shop/cart"] == "cart-v1",
+          str(cred_formal))
+    r = c.post(f"/trials/{tid}/ratio", headers=H_PLAT, json={"ratio": 100})
+    check("ratio adjusted to 100", r.status_code == 200, r.text)
+    cred_cand = c.post(f"/trials/{tid}/credentials").json()
+    check("ratio 100 issues the candidate side",
+          cred_cand["side"] == "candidate"
+          and cred_cand["targets"]["/shop/checkout"] == "checkout-v2",
+          str(cred_cand))
+    check("credential resolves the candidate target",
+          c.get("/resolve", params={"path": "/shop/cart",
+                                    "credential": cred_cand["token"]}).json()
+          ["backend_id"] == "cart-v2")
+    check("earlier credential keeps its snapshot after the ratio change",
+          c.get("/resolve", params={"path": "/shop/cart",
+                                    "credential": cred_formal["token"]}).json()
+          ["backend_id"] == "cart-v1")
+    check("no credential -> formal route",
+          c.get("/resolve", params={"path": "/shop/cart"}).json()["backend_id"]
+          == "cart-v1")
+    r = c.get("/resolve", params={"path": "/shop/cart", "credential": "bogus"})
+    check("invalid credential does not fall back to plain resolution",
+          r.json()["status"] == "credential_invalid"
+          and "backend_id" not in r.json(), r.text)
+    r = c.get("/resolve", params={"path": "/shop/home",
+                                  "credential": cred_cand["token"]})
+    check("credential not covering the path does not fall back",
+          r.json()["status"] == "path_not_covered", r.text)
+    p = replica.sync()
+    check("trial invisible to the edge (candidates never distributed)",
+          all(ch.get("backend_id") not in ("cart-v2", "checkout-v2")
+              for ch in p["changes"]), str(p["changes"]))
+    r = c.post(f"/trials/{tid}/promote", headers=H_PLAT)
+    check("promote succeeds as one formal change",
+          r.status_code == 200 and r.json()["status"] == "promoted", r.text)
+    p = replica.sync()
+    check("edge receives the whole group in a single version",
+          p["changes"] == [
+              {"op": "update", "path": "/shop/cart", "backend_id": "cart-v2"},
+              {"op": "update", "path": "/shop/checkout",
+               "backend_id": "checkout-v2"}], str(p["changes"]))
+    check("formal credential still resolves the pre-promotion target",
+          c.get("/resolve", params={"path": "/shop/cart",
+                                    "credential": cred_formal["token"]}).json()
+          ["backend_id"] == "cart-v1")
+    r = c.post("/backends/drain", json={"backend_id": "cart-v1"})
+    check("drain the old cart backend", r.status_code == 200, r.text)
+    r = c.post("/backends/decommission", json={"backend_id": "cart-v1"})
+    check("decommission blocked by the live credential (paths listed)",
+          r.status_code == 409
+          and r.json()["blocking_credential_paths"] == ["/shop/cart"], r.text)
+
     # inspection endpoints
     scope = c.get(f"/teams/{plat}/scope").json()
     check("scope endpoint shows platform prefixes",
@@ -247,7 +325,9 @@ def main() -> int:
           {"team.create", "delegation.create", "delegation.revoke",
            "route.publish", "route.offline", "transfer.propose",
            "transfer.confirm", "replica.register", "replica.ack",
-           "backend.drain", "backend.decommission"} <= actions,
+           "backend.drain", "backend.decommission",
+           "trial.create", "trial.ratio", "trial.promote",
+           "credential.issue"} <= actions,
           str(sorted(actions)))
 
     print()

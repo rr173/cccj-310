@@ -990,6 +990,571 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(st["status"], "decommissioned")
         self.publish("/conc9/z2", "be-c9x", h, code=409)
 
+    # ===== cross-path gray trials (origin-only) ==========================
+
+    # -- helpers ----------------------------------------------------------
+    def create_trial(self, delegation_id, entries, ratio=50, ttl=3600,
+                     headers=ADMIN, code=201):
+        r = self.client.post("/trials", headers=headers, json={
+            "delegation_id": delegation_id,
+            "entries": [{"path": p, "candidate_backend": c} for p, c in entries],
+            "ratio": ratio,
+            "credential_ttl_seconds": ttl,
+        })
+        self.assertEqual(r.status_code, code, r.text)
+        return r.json()
+
+    def issue(self, trial_id, code=201):
+        r = self.client.post(f"/trials/{trial_id}/credentials")
+        self.assertEqual(r.status_code, code, r.text)
+        return r.json()
+
+    def resolve_cred(self, path, token):
+        r = self.client.get("/resolve",
+                            params={"path": path, "credential": token})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    # -- 40. trial lifecycle: issue at 0%/100%, edges see nothing ---------
+    def test_40_trial_happy_path(self):
+        t = self.admin_team("g40-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gray", t)
+        self.publish("/gray/cart", "be-g40-cart-v1", h)
+        self.publish("/gray/checkout", "be-g40-checkout-v1", h)
+        trial = self.create_trial(
+            d["id"],
+            [("/gray/cart", "be-g40-cart-v2"),
+             ("/gray/checkout", "be-g40-checkout-v2")],
+            ratio=0, headers=h,
+        )
+        tid = trial["id"]
+        self.assertEqual(trial["status"], "active")
+        self.assertEqual({e["path"] for e in trial["entries"]},
+                         {"/gray/cart", "/gray/checkout"})
+        self.assertEqual(trial["credential_ttl_seconds"], 3600)
+
+        # ratio 0 -> always the formal side, for the whole session
+        cred = self.issue(tid)
+        self.assertEqual(cred["side"], "formal")
+        self.assertEqual(cred["targets"], {"/gray/cart": "be-g40-cart-v1",
+                                           "/gray/checkout": "be-g40-checkout-v1"})
+        got = self.resolve_cred("/gray/cart", cred["token"])
+        self.assertEqual(got["status"], "configured")
+        self.assertEqual(got["backend_id"], "be-g40-cart-v1")
+        self.assertEqual(got["source"], "credential")
+        self.assertEqual(got["side"], "formal")
+
+        # ratio change affects only new sessions
+        r = self.client.post(f"/trials/{tid}/ratio", headers=h,
+                             json={"ratio": 100})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["ratio"], 100)
+        cred2 = self.issue(tid)
+        self.assertEqual(cred2["side"], "candidate")
+        self.assertEqual(cred2["targets"]["/gray/checkout"], "be-g40-checkout-v2")
+        got = self.resolve_cred("/gray/checkout", cred2["token"])
+        self.assertEqual(got["backend_id"], "be-g40-checkout-v2")
+        # the previously issued credential is untouched by the ratio change
+        got = self.resolve_cred("/gray/cart", cred["token"])
+        self.assertEqual(got["backend_id"], "be-g40-cart-v1")
+
+        # without a credential, plain formal resolution is unchanged
+        self.assertEqual(self.resolve("/gray/cart")["backend_id"], "be-g40-cart-v1")
+
+        # the trial is origin-only: no config version, nothing for the edge
+        rid = self.register_replica("gray-1", "/gray")["id"]
+        p = self.pull(rid, 0)
+        self.assertEqual({c["path"]: c["backend_id"] for c in p["changes"]},
+                         {"/gray/cart": "be-g40-cart-v1",
+                          "/gray/checkout": "be-g40-checkout-v1"})
+        # inspection
+        det = self.client.get(f"/trials/{tid}").json()
+        self.assertEqual(det["credential_count"], 2)
+        listed = self.client.get("/trials",
+                                 params={"delegation_id": d["id"]}).json()
+        self.assertEqual([x["id"] for x in listed], [tid])
+        cdet = self.client.get(f"/credentials/{cred2['token']}").json()
+        self.assertEqual(cdet["side"], "candidate")
+        self.assertFalse(cdet["expired"])
+        self.assertEqual(set(cdet["effective_paths"]),
+                         {"/gray/cart", "/gray/checkout"})
+        self.assertEqual(cdet["lost_paths"], [])
+
+    # -- 41. creation validation -------------------------------------------
+    def test_41_trial_creation_validation(self):
+        t = self.admin_team("g41-a")
+        t2 = self.admin_team("g41-b")
+        h = {"X-Actor-Team-Id": str(t)}
+        h2 = {"X-Actor-Team-Id": str(t2)}
+        d = self.delegate("/gval", t)
+        self.publish("/gval/a", "be-g41-a", h)
+        self.publish("/gval/c", "be-g41-c", h)
+        self.delegate("/gval/sub", t2, headers=h)
+        self.publish("/gval/sub/b", "be-g41-b", h2)
+
+        body = {"delegation_id": d["id"], "ratio": 50,
+                "credential_ttl_seconds": 3600}
+        # unknown delegation
+        r = self.client.post("/trials", headers=h, json={
+            **body, "delegation_id": 99999,
+            "entries": [{"path": "/gval/a", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 404)
+        # path without an active route
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/zzz", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "not_direct_active_routes")
+        self.assertEqual(r.json()["paths"], ["/gval/zzz"])
+        # a sub-delegation's route is not a direct route of this delegation
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/sub/b", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "not_direct_active_routes")
+        # another team cannot operate the delegation's trials
+        r = self.client.post("/trials", headers=h2, json={
+            **body, "entries": [{"path": "/gval/a", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 403)
+        # duplicate path after normalization
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/a", "candidate_backend": "x"},
+                                {"path": "/gval/a/", "candidate_backend": "y"}]})
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(r.json()["error"], "duplicate_path")
+        # ratio / ttl bounds
+        r = self.client.post("/trials", headers=h, json={
+            **body, "ratio": 101,
+            "entries": [{"path": "/gval/a", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 422)
+        r = self.client.post("/trials", headers=h, json={
+            **body, "credential_ttl_seconds": 0,
+            "entries": [{"path": "/gval/a", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 422)
+        # decommissioned candidate refused (be-old was decommissioned in test_27)
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/a", "candidate_backend": "be-old"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "backend_decommissioned")
+        # draining candidate refused
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g41-drained-cand"})
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/a",
+                                 "candidate_backend": "be-g41-drained-cand"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "backend_draining")
+        # draining formal-side backend refused at trial start
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g41-a"})
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/a", "candidate_backend": "be-g41-ok"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "backend_draining")
+
+        # a valid trial on the remaining path; a second active one conflicts
+        trial = self.create_trial(d["id"], [("/gval/c", "be-g41-c2")], headers=h)
+        r = self.client.post("/trials", headers=h, json={
+            **body, "entries": [{"path": "/gval/c", "candidate_backend": "y"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "trial_active_exists")
+        # after stopping it, an admin may run the next trial on the delegation
+        r = self.client.post(f"/trials/{trial['id']}/stop", headers=h)
+        self.assertEqual(r.status_code, 200)
+        trial2 = self.create_trial(d["id"], [("/gval/c", "be-g41-c3")],
+                                   ratio=10, headers=ADMIN)
+        self.assertEqual(trial2["status"], "active")
+        # a revoked delegation rejects new trials
+        d2 = self.delegate("/gval2", t)
+        self.client.delete(f"/delegations/{d2['id']}", headers=ADMIN)
+        r = self.client.post("/trials", headers=h, json={
+            **body, "delegation_id": d2["id"],
+            "entries": [{"path": "/gval2/a", "candidate_backend": "x"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "delegation_revoked")
+
+    # -- 42. credential resolution rules: never fall back ------------------
+    def test_42_credential_resolution_rules(self):
+        from app.database import write_tx
+
+        t = self.admin_team("g42-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gcred", t)
+        self.publish("/gcred/x", "be-g42-x1", h)
+        self.publish("/gcred/y", "be-g42-y1", h)
+        trial = self.create_trial(
+            d["id"],
+            [("/gcred/x", "be-g42-x2"), ("/gcred/y", "be-g42-y2")],
+            ratio=100, headers=h,
+        )
+        cred = self.issue(trial["id"])
+        # unknown token: no fallback to the formal route
+        got = self.resolve_cred("/gcred/x", "definitely-not-a-token")
+        self.assertEqual(got["status"], "credential_invalid")
+        self.assertNotIn("backend_id", got)
+        # valid credential, path outside the group: no fallback either
+        got = self.resolve_cred("/gcred", cred["token"])
+        self.assertEqual(got["status"], "path_not_covered")
+        self.assertNotIn("backend_id", got)
+        # unknown credential inspection is a 404
+        r = self.client.get("/credentials/definitely-not-a-token")
+        self.assertEqual(r.status_code, 404)
+        # expired credential: dedicated status, still no fallback
+        with write_tx() as conn:
+            conn.execute(
+                "UPDATE credentials SET expires_at = datetime('now', '-1 seconds') "
+                "WHERE token = ?",
+                (cred["token"],),
+            )
+        got = self.resolve_cred("/gcred/x", cred["token"])
+        self.assertEqual(got["status"], "credential_expired")
+        self.assertNotIn("backend_id", got)
+        det = self.client.get(f"/credentials/{cred['token']}").json()
+        self.assertTrue(det["expired"])
+
+    # -- 43. stop freezes issuance, not credentials or formal routes -------
+    def test_43_stop_freezes_issuance_not_credentials(self):
+        t = self.admin_team("g43-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gstop", t)
+        self.publish("/gstop/a", "be-g43-a1", h)
+        trial = self.create_trial(d["id"], [("/gstop/a", "be-g43-a2")],
+                                  ratio=0, headers=h)
+        cred = self.issue(trial["id"])
+        self.assertEqual(cred["side"], "formal")
+        r = self.client.post(f"/trials/{trial['id']}/stop", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "stopped")
+        self.assertIsNotNone(r.json()["closed_at"])
+        # issuance is over
+        r = self.issue(trial["id"], code=409)
+        self.assertEqual(r["error"], "trial_not_active")
+        # stopping again / ratio change / promote on a stopped trial: refused
+        r = self.client.post(f"/trials/{trial['id']}/stop", headers=h)
+        self.assertEqual(r.status_code, 409)
+        r = self.client.post(f"/trials/{trial['id']}/ratio", headers=h,
+                             json={"ratio": 80})
+        self.assertEqual(r.status_code, 409)
+        r = self.client.post(f"/trials/{trial['id']}/promote", headers=h)
+        self.assertEqual(r.status_code, 409)
+        # formal routes were not modified by the stop
+        self.assertEqual(self.resolve("/gstop/a")["backend_id"], "be-g43-a1")
+        # the issued credential still resolves its snapshot
+        got = self.resolve_cred("/gstop/a", cred["token"])
+        self.assertEqual(got["status"], "configured")
+        self.assertEqual(got["backend_id"], "be-g43-a1")
+
+    # -- 44. promote: one atomic formal change, credentials unchanged ------
+    def test_44_promote_is_one_atomic_formal_change(self):
+        t = self.admin_team("g44-a")
+        t2 = self.admin_team("g44-b")
+        h = {"X-Actor-Team-Id": str(t)}
+        h2 = {"X-Actor-Team-Id": str(t2)}
+        d = self.delegate("/gprom", t)
+        ra = self.publish("/gprom/cart", "be-g44-cart-v1", h)
+        rb = self.publish("/gprom/checkout", "be-g44-checkout-v1", h)
+        rid = self.register_replica("gprom-1", "/gprom")["id"]
+        p = self.pull(rid, 0)
+        self.ack(rid, p["target_version"])
+        v_before = self.latest_version(rid)
+
+        # a pending handover proposal based on the old targets
+        r = self.client.post("/transfers", headers=ADMIN,
+                             json={"delegation_id": d["id"], "to_team_id": t2})
+        pid = r.json()["id"]
+
+        trial = self.create_trial(
+            d["id"],
+            [("/gprom/cart", "be-g44-cart-v2"),
+             ("/gprom/checkout", "be-g44-checkout-v2")],
+            ratio=0, headers=h,
+        )
+        tid = trial["id"]
+        cred_formal = self.issue(tid)                    # formal snapshot
+        self.client.post(f"/trials/{tid}/ratio", headers=h, json={"ratio": 100})
+        cred_cand = self.issue(tid)                      # candidate snapshot
+
+        r = self.client.post(f"/trials/{tid}/promote", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "promoted")
+        self.assertEqual(r.json()["config_version"], v_before + 1)
+
+        # routes were re-pointed in place: same route rows, no offline rows
+        routes = {x["path"]: x for x in self.client.get(
+            "/routes", params={"delegation_id": d["id"]}).json()}
+        self.assertEqual(routes["/gprom/cart"]["id"], ra["id"])
+        self.assertEqual(routes["/gprom/cart"]["backend_id"], "be-g44-cart-v2")
+        self.assertEqual(routes["/gprom/cart"]["status"], "active")
+        self.assertIsNone(routes["/gprom/cart"]["offline_at"])
+        self.assertEqual(routes["/gprom/checkout"]["id"], rb["id"])
+        self.assertEqual(routes["/gprom/checkout"]["backend_id"],
+                         "be-g44-checkout-v2")
+        # exactly one new config version carrying the whole group
+        self.assertEqual(self.latest_version(rid), v_before + 1)
+        p = self.pull(rid, v_before)
+        self.assertEqual(p["target_version"], v_before + 1)
+        self.assertEqual(p["changes"], [
+            {"op": "update", "path": "/gprom/cart",
+             "backend_id": "be-g44-cart-v2"},
+            {"op": "update", "path": "/gprom/checkout",
+             "backend_id": "be-g44-checkout-v2"},
+        ])
+        # origin resolves the new formal targets
+        self.assertEqual(self.resolve("/gprom/cart")["backend_id"],
+                         "be-g44-cart-v2")
+        # the pending handover proposal was voided by the retarget
+        props = {x["id"]: x["status"] for x in self.client.get(
+            "/transfers", params={"delegation_id": d["id"]}).json()}
+        self.assertEqual(props[pid], "superseded")
+        r = self.client.post(f"/transfers/{pid}/confirm", headers=h2)
+        self.assertEqual(r.status_code, 409)
+        # issued credentials keep their issuance-time targets
+        got = self.resolve_cred("/gprom/cart", cred_formal["token"])
+        self.assertEqual(got["backend_id"], "be-g44-cart-v1")
+        got = self.resolve_cred("/gprom/cart", cred_cand["token"])
+        self.assertEqual(got["backend_id"], "be-g44-cart-v2")
+        # the promoted trial no longer issues or promotes
+        self.issue(tid, code=409)
+        r = self.client.post(f"/trials/{tid}/promote", headers=h)
+        self.assertEqual(r.status_code, 409)
+        # a subsequent trial on the new formal state is allowed and does not
+        # rewrite the older credentials
+        trial2 = self.create_trial(
+            d["id"], [("/gprom/cart", "be-g44-cart-v3")], ratio=100, headers=h)
+        self.assertEqual(trial2["entries"][0]["formal_backend"], "be-g44-cart-v2")
+        got = self.resolve_cred("/gprom/cart", cred_formal["token"])
+        self.assertEqual(got["backend_id"], "be-g44-cart-v1")
+
+    # -- 45. auto-end: offline / handover / revocation ---------------------
+    def test_45_trial_auto_end_rules(self):
+        t1 = self.admin_team("g45-a")
+        t2 = self.admin_team("g45-b")
+        h1 = {"X-Actor-Team-Id": str(t1)}
+        h2 = {"X-Actor-Team-Id": str(t2)}
+
+        # (a) offlining an original route ends the trial
+        d = self.delegate("/gend1", t1)
+        self.publish("/gend1/a", "be-g45-a1", h1)
+        self.publish("/gend1/b", "be-g45-b1", h1)
+        trial = self.create_trial(
+            d["id"],
+            [("/gend1/a", "be-g45-a2"), ("/gend1/b", "be-g45-b2")],
+            ratio=100, headers=h1)
+        cred = self.issue(trial["id"])
+        r = self.client.delete("/routes", params={"path": "/gend1/a"}, headers=h1)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.client.get(f"/trials/{trial['id']}").json()
+                         ["status"], "ended")
+        self.issue(trial["id"], code=409)
+        r = self.client.post(f"/trials/{trial['id']}/promote", headers=h1)
+        self.assertEqual(r.status_code, 409)
+        # the credential lost /gend1/a forever but keeps the live /gend1/b
+        got = self.resolve_cred("/gend1/a", cred["token"])
+        self.assertEqual(got["status"], "credential_path_lost")
+        got = self.resolve_cred("/gend1/b", cred["token"])
+        self.assertEqual(got["status"], "configured")
+        self.assertEqual(got["backend_id"], "be-g45-b2")
+        # republishing the same path does not recover the credential
+        self.publish("/gend1/a", "be-g45-a3", h1)
+        got = self.resolve_cred("/gend1/a", cred["token"])
+        self.assertEqual(got["status"], "credential_path_lost")
+        det = self.client.get(f"/credentials/{cred['token']}").json()
+        self.assertEqual(det["lost_paths"], ["/gend1/a"])
+        self.assertEqual(det["effective_paths"], {"/gend1/b": "be-g45-b2"})
+
+        # (b) a handover ends the trial; credentials keep resolving (routes live)
+        d2 = self.delegate("/gend2", t1)
+        self.publish("/gend2/a", "be-g45-c1", h1)
+        trial2 = self.create_trial(d2["id"], [("/gend2/a", "be-g45-c2")],
+                                   ratio=100, headers=h1)
+        cred2 = self.issue(trial2["id"])
+        r = self.client.post("/transfers", headers=ADMIN,
+                             json={"delegation_id": d2["id"], "to_team_id": t2})
+        pid = r.json()["id"]
+        r = self.client.post(f"/transfers/{pid}/confirm", headers=h2)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.client.get(f"/trials/{trial2['id']}").json()
+                         ["status"], "ended")
+        self.issue(trial2["id"], code=409)
+        got = self.resolve_cred("/gend2/a", cred2["token"])
+        self.assertEqual(got["status"], "configured")
+        self.assertEqual(got["backend_id"], "be-g45-c2")
+
+        # (c) revocation ends the trial and kills the credential's paths
+        d3 = self.delegate("/gend3", t1)
+        self.publish("/gend3/a", "be-g45-d1", h1)
+        trial3 = self.create_trial(d3["id"], [("/gend3/a", "be-g45-d2")],
+                                   ratio=100, headers=h1)
+        cred3 = self.issue(trial3["id"])
+        r = self.client.delete(f"/delegations/{d3['id']}", headers=ADMIN)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.client.get(f"/trials/{trial3['id']}").json()
+                         ["status"], "ended")
+        got = self.resolve_cred("/gend3/a", cred3["token"])
+        self.assertEqual(got["status"], "credential_path_lost")
+        # re-delegation + republication does not resurrect the credential
+        self.delegate("/gend3", t2)
+        self.publish("/gend3/a", "be-g45-d3", h2)
+        got = self.resolve_cred("/gend3/a", cred3["token"])
+        self.assertEqual(got["status"], "credential_path_lost")
+
+    # -- 46. decommission blocked by live credentials -----------------------
+    def test_46_decommission_blocked_by_live_credentials(self):
+        from app.database import write_tx
+
+        t = self.admin_team("g46-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gdec", t)
+        self.publish("/gdec/a", "be-g46-old", h)
+        trial = self.create_trial(d["id"], [("/gdec/a", "be-g46-new")],
+                                  ratio=0, headers=h)
+        cred = self.issue(trial["id"])      # formal side -> be-g46-old
+        # promote: the route moves on; the credential still resolves the old
+        # backend while it is unexpired and the route row stays active
+        r = self.client.post(f"/trials/{trial['id']}/promote", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.resolve("/gdec/a")["backend_id"], "be-g46-new")
+        self.assertEqual(self.resolve_cred("/gdec/a", cred["token"])
+                         ["backend_id"], "be-g46-old")
+        # drain is fine; decommission is blocked by the live credential path
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g46-old"})
+        r = self.client.post("/backends/decommission", headers=ADMIN,
+                             json={"backend_id": "be-g46-old"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["blocking_routes"], [])
+        self.assertEqual(r.json()["blocking_replicas"], [])
+        self.assertEqual(r.json()["blocking_credential_paths"], ["/gdec/a"])
+        st = self.client.get("/backends/status",
+                             params={"backend_id": "be-g46-old"}).json()
+        self.assertEqual(st["blocking_credential_paths"], ["/gdec/a"])
+        self.assertFalse(st["decommission_ready"])
+        # once the credential expires, the backend can go
+        with write_tx() as conn:
+            conn.execute(
+                "UPDATE credentials SET expires_at = datetime('now', '-1 seconds') "
+                "WHERE token = ?",
+                (cred["token"],),
+            )
+        r = self.client.post("/backends/decommission", headers=ADMIN,
+                             json={"backend_id": "be-g46-old"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+        # a trial as such never blocks decommission; only live credentials do
+        self.publish("/gdec/b", "be-g46-b1", h)
+        self.create_trial(d["id"], [("/gdec/b", "be-g46-cand")], headers=h)
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g46-cand"})
+        r = self.client.post("/backends/decommission", headers=ADMIN,
+                             json={"backend_id": "be-g46-cand"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    # -- 47. drained formal still promotable; drained candidate is not -----
+    def test_47_promotion_backend_rules(self):
+        t = self.admin_team("g47-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gdr", t)
+        self.publish("/gdr/a", "be-g47-old", h)
+        self.publish("/gdr/b", "be-g47-b1", h)
+        trial = self.create_trial(
+            d["id"],
+            [("/gdr/a", "be-g47-new"), ("/gdr/b", "be-g47-b2")],
+            ratio=50, headers=h)
+        # draining the formal backend blocks new issuance ...
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g47-old"})
+        r = self.issue(trial["id"], code=409)
+        self.assertEqual(r["error"], "backend_draining")
+        # ... but promotion is exactly the allowed migration away from it
+        r = self.client.post(f"/trials/{trial['id']}/promote", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.resolve("/gdr/a")["backend_id"], "be-g47-new")
+        # a drained candidate blocks both issuance and promotion
+        trial2 = self.create_trial(d["id"], [("/gdr/b", "be-g47-b3")], headers=h)
+        self.client.post("/backends/drain", headers=ADMIN,
+                         json={"backend_id": "be-g47-b3"})
+        r = self.issue(trial2["id"], code=409)
+        self.assertEqual(r["error"], "backend_draining")
+        r = self.client.post(f"/trials/{trial2['id']}/promote", headers=h)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "backend_draining")
+        r = self.client.post(f"/trials/{trial2['id']}/stop", headers=h)
+        self.assertEqual(r.status_code, 200)
+
+    # -- 48. concurrent issuance and promotion stay consistent -------------
+    def test_48_concurrent_issuance_and_promotion(self):
+        t = self.admin_team("g48-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/gconc", t)
+        self.publish("/gconc/a", "be-g48-a1", h)
+        self.publish("/gconc/b", "be-g48-b1", h)
+        trial = self.create_trial(
+            d["id"],
+            [("/gconc/a", "be-g48-a2"), ("/gconc/b", "be-g48-b2")],
+            ratio=50, headers=h)
+        tid = trial["id"]
+
+        def issue_one(_):
+            r = self.client.post(f"/trials/{tid}/credentials")
+            return r.status_code, r.json()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(issue_one, range(60)))
+        formal = {"/gconc/a": "be-g48-a1", "/gconc/b": "be-g48-b1"}
+        candidate = {"/gconc/a": "be-g48-a2", "/gconc/b": "be-g48-b2"}
+        tokens, sides = [], set()
+        for code, payload in results:
+            self.assertEqual(code, 201, payload)
+            # one issuance = one side for the whole session, never mixed
+            self.assertIn(payload["targets"], (formal, candidate))
+            self.assertEqual(
+                payload["side"],
+                "formal" if payload["targets"] == formal else "candidate")
+            sides.add(payload["side"])
+            tokens.append(payload["token"])
+        self.assertEqual(sides, {"formal", "candidate"})
+
+        # concurrent promotions: exactly one winner
+        def promote_once(_):
+            return self.client.post(f"/trials/{tid}/promote",
+                                    headers=h).status_code
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            codes = list(pool.map(promote_once, range(4)))
+        self.assertEqual(codes.count(200), 1)
+        self.assertEqual(codes.count(409), 3)
+        # every credential issued before the promotion still resolves to its
+        # own snapshot, never to a half-promoted state
+        for tok in tokens:
+            got = self.resolve_cred("/gconc/a", tok)
+            self.assertEqual(got["status"], "configured")
+            self.assertIn(got["backend_id"], ("be-g48-a1", "be-g48-a2"))
+        self.issue(tid, code=409)
+
+    # -- 49. trials and credentials survive a restart -----------------------
+    def test_49_trials_and_credentials_survive_restart(self):
+        t = self.admin_team("g49-a")
+        h = {"X-Actor-Team-Id": str(t)}
+        d = self.delegate("/greboot", t)
+        self.publish("/greboot/a", "be-g49-a1", h)
+        trial = self.create_trial(d["id"], [("/greboot/a", "be-g49-a2")],
+                                  ratio=100, headers=h)
+        cred = self.issue(trial["id"])
+        init_db()  # simulated restart: schema re-asserted, data kept
+        got = self.client.get(f"/trials/{trial['id']}").json()
+        self.assertEqual(got["status"], "active")
+        self.assertEqual(got["ratio"], 100)
+        self.assertEqual(got["credential_ttl_seconds"], 3600)
+        cred2 = self.issue(trial["id"])  # still issuing after the restart
+        self.assertEqual(cred2["side"], "candidate")
+        got = self.resolve_cred("/greboot/a", cred["token"])
+        self.assertEqual(got["status"], "configured")
+        self.assertEqual(got["backend_id"], "be-g49-a2")
+        det = self.client.get(f"/credentials/{cred['token']}").json()
+        self.assertFalse(det["expired"])
+        self.assertEqual(det["effective_paths"], {"/greboot/a": "be-g49-a2"})
+        r = self.client.post(f"/trials/{trial['id']}/stop", headers=h)
+        self.assertEqual(r.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
