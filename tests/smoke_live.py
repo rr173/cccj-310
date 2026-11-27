@@ -316,6 +316,99 @@ def main() -> int:
           r.status_code == 409
           and r.json()["blocking_credential_paths"] == ["/shop/cart"], r.text)
 
+    # ---- export-job queue and start permits ----
+    job_team = c.post("/teams", json={"name": "exports"}).json()["id"]
+    H_JOB = {"X-Actor-Team-Id": str(job_team)}
+    r = c.post("/delegations",
+               json={"prefix": "/exports", "team_id": job_team})
+    check("exports team gets its own space", r.status_code == 201, r.text)
+    r = c.post("/routes", headers=H_JOB,
+               json={"path": "/exports/a", "backend_id": "be-job-a"})
+    check("exports publishes /exports/a", r.status_code == 201, r.text)
+    r = c.post("/routes", headers=H_JOB,
+               json={"path": "/exports/b", "backend_id": "be-job-b"})
+    check("exports publishes /exports/b", r.status_code == 201, r.text)
+    # no capacity registered -> a job waits
+    r = c.post("/jobs", headers=H_JOB, json={
+        "ticket": "smoke-1",
+        "paths": [{"path": "/exports/a", "slots": 1},
+                  {"path": "/exports/b", "slots": 1}]})
+    check("job waits without registered capacity",
+          r.status_code == 201 and r.json()["status"] == "waiting"
+          and r.json()["blocked_reason"] == "target_unavailable", r.text)
+    # register a=2, b=1 -> the waiting ticket starts immediately
+    for be, slots in (("be-job-a", 2), ("be-job-b", 1)):
+        r = c.put(f"/backends/{be}/capacity", json={"backend_id": be,
+                                                    "slots": slots})
+        check(f"capacity set for {be}", r.status_code == 200, r.text)
+    job = [j for j in c.get("/jobs", headers=H_JOB).json()
+           if j["ticket"] == "smoke-1"][0]
+    check("waiting ticket is released without a new submission",
+          job["status"] == "started" and job["permit"] is not None, str(job))
+    check("permit pins paths, backends and slot counts",
+          sorted((p["path"], p["backend_id"], p["slots"])
+                 for p in job["permit"]["paths"])
+          == [("/exports/a", "be-job-a", 1), ("/exports/b", "be-job-b", 1)],
+          str(job["permit"]))
+    # idempotent retry does not double-occupy; changed content is refused
+    r = c.post("/jobs", headers=H_JOB, json={
+        "ticket": "smoke-1",
+        "paths": [{"path": "/exports/a", "slots": 1},
+                  {"path": "/exports/b", "slots": 1}]})
+    check("same ticket + same content is an idempotent retry",
+          r.status_code == 201 and r.json()["id"] == job["id"]
+          and r.json().get("deduplicated") is True, r.text)
+    r = c.post("/jobs", headers=H_JOB, json={
+        "ticket": "smoke-1", "paths": [{"path": "/exports/a", "slots": 3}]})
+    check("same ticket + changed content is rejected",
+          r.status_code == 409 and r.json()["error"] == "ticket_conflict", r.text)
+    # capacity may drop to the held slots but never below them
+    r = c.put("/backends/be-job-a/capacity", json={"backend_id": "be-job-a",
+                                                   "slots": 1})
+    check("capacity may drop to exactly the held slots",
+          r.status_code == 200 and r.json()["slots"] == 1, r.text)
+    r = c.put("/backends/be-job-a/capacity", json={"backend_id": "be-job-a",
+                                                   "slots": 0})
+    check("capacity below held slots is refused",
+          r.status_code == 409 and r.json()["error"] == "capacity_below_usage",
+          r.text)
+    # a second ticket waits on b, then starts the moment smoke-1 finishes
+    r = c.post("/jobs", headers=H_JOB, json={
+        "ticket": "smoke-2", "paths": [{"path": "/exports/b", "slots": 1}]})
+    check("second ticket waits for the held slot",
+          r.status_code == 201 and r.json()["status"] == "waiting"
+          and r.json()["blocked_reason"] == "waiting_for_slots", r.text)
+    r = c.post(f"/jobs/{job['id']}/finish", headers=H_JOB)
+    check("started ticket can be finished", r.status_code == 200
+          and r.json()["status"] == "finished", r.text)
+    r = c.post(f"/jobs/{job['id']}/finish", headers=H_JOB)
+    check("repeated finish never returns slots twice", r.status_code == 200
+          and c.get("/backends/be-job-b/capacity").json()["slots_in_use"] == 1,
+          r.text)
+    job2 = [j for j in c.get("/jobs", headers=H_JOB).json()
+            if j["ticket"] == "smoke-2"][0]
+    check("finishing releases the next waiter immediately",
+          job2["status"] == "started", str(job2))
+    # draining b issues no new permit and never blocks decommission, while
+    # the started job on b does block it and is named.
+    c.post("/backends/drain", json={"backend_id": "be-job-b"})
+    r = c.post("/jobs", headers=H_JOB, json={
+        "ticket": "smoke-3", "paths": [{"path": "/exports/b", "slots": 1}]})
+    check("drained backend gets no start permit",
+          r.status_code == 201 and r.json()["status"] == "waiting"
+          and r.json()["blocked_reason"] == "target_unavailable", r.text)
+    r = c.post("/backends/decommission", json={"backend_id": "be-job-b"})
+    check("started job blocks decommission and is named",
+          r.status_code == 409
+          and [b["ticket"] for b in r.json()["blocking_jobs"]] == ["smoke-2"],
+          r.text)
+    r = c.post(f"/jobs/{job2['id']}/finish", headers=H_JOB)
+    check("finishing the last started job frees it",
+          r.status_code == 200, r.text)
+    st = c.get("/backends/status", params={"backend_id": "be-job-b"}).json()
+    check("waiting jobs never block decommission",
+          st["blocking_jobs"] == [], str(st))
+
     # inspection endpoints
     scope = c.get(f"/teams/{plat}/scope").json()
     check("scope endpoint shows platform prefixes",

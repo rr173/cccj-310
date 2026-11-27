@@ -180,6 +180,76 @@ CREATE TABLE IF NOT EXISTS credentials (
 );
 CREATE INDEX IF NOT EXISTS ix_credential_trial ON credentials(trial_id);
 CREATE INDEX IF NOT EXISTS ix_credential_expiry ON credentials(expires_at);
+
+-- Export-job queue and processing slots.  This feature only issues start
+-- permits: the router never runs a job nor calls a backend.
+--
+-- Admins set a per-backend slot total; it may never drop below the slots
+-- actually held by started, unfinished jobs.  A backend without a row has
+-- no registered capacity, so every job targeting it waits.
+CREATE TABLE IF NOT EXISTS backend_capacities (
+    backend_id  TEXT PRIMARY KEY,
+    slots       INTEGER NOT NULL CHECK (slots >= 0),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- One row per team ticket.  ``ticket`` is unique inside its team; a retry
+-- with byte-identical requirements is idempotent, reusing the ticket with
+-- different requirements is rejected.  Requirements pin the *original
+-- route row* (``job_paths.route_id``): an offline route or a direct
+-- delegation handover voids any waiting job built on it for good.
+CREATE TABLE IF NOT EXISTS jobs (
+    id            INTEGER PRIMARY KEY,
+    team_id       INTEGER NOT NULL REFERENCES teams(id),
+    ticket        TEXT NOT NULL,
+    request_hash  TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'waiting'
+                  CHECK (status IN ('waiting', 'started', 'finished',
+                                    'withdrawn', 'voided')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    started_at    TEXT,
+    finished_at   TEXT,
+    withdrawn_at  TEXT,
+    voided_at     TEXT,
+    void_reason   TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_job_team_ticket
+    ON jobs(team_id, ticket);
+CREATE INDEX IF NOT EXISTS ix_job_status ON jobs(status);
+
+CREATE TABLE IF NOT EXISTS job_paths (
+    id        INTEGER PRIMARY KEY,
+    job_id    INTEGER NOT NULL REFERENCES jobs(id),
+    path      TEXT NOT NULL,
+    route_id  INTEGER NOT NULL REFERENCES routes(id),
+    slots     INTEGER NOT NULL CHECK (slots > 0),
+    UNIQUE (job_id, path)
+);
+CREATE INDEX IF NOT EXISTS ix_job_path_route ON job_paths(route_id);
+
+-- The start permit is immutable: the paths, backends and slot counts are
+-- snapshotted at release time.  Later route retargeting/offline/handover
+-- never moves held slots; only the owning team finishing the job returns
+-- them, and only once (the job row makes completion idempotent).
+CREATE TABLE IF NOT EXISTS permits (
+    id          INTEGER PRIMARY KEY,
+    job_id      INTEGER NOT NULL UNIQUE REFERENCES jobs(id),
+    team_id     INTEGER NOT NULL REFERENCES teams(id),
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_permit_team ON permits(team_id);
+
+CREATE TABLE IF NOT EXISTS permit_paths (
+    id          INTEGER PRIMARY KEY,
+    permit_id   INTEGER NOT NULL REFERENCES permits(id),
+    path        TEXT NOT NULL,
+    route_id    INTEGER NOT NULL REFERENCES routes(id),
+    backend_id  TEXT NOT NULL,
+    slots       INTEGER NOT NULL CHECK (slots > 0),
+    UNIQUE (permit_id, path)
+);
+CREATE INDEX IF NOT EXISTS ix_permit_path_backend
+    ON permit_paths(backend_id);
 """
 
 
@@ -328,4 +398,19 @@ def backend_dict(row: sqlite3.Row) -> dict:
         "status": row["status"],
         "draining_since": row["draining_since"],
         "decommissioned_at": row["decommissioned_at"],
+    }
+
+
+def job_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "team_id": row["team_id"],
+        "ticket": row["ticket"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "withdrawn_at": row["withdrawn_at"],
+        "voided_at": row["voided_at"],
+        "void_reason": row["void_reason"],
     }

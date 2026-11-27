@@ -13,6 +13,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from collections import defaultdict
 from typing import NamedTuple
 
 from . import paths
@@ -20,6 +21,7 @@ from .database import (
     audit_dict,
     backend_dict,
     delegation_dict,
+    job_dict,
     proposal_dict,
     replica_dict,
     route_dict,
@@ -353,6 +355,11 @@ def revoke_delegation(
     if parent is not None:
         _invalidate_pending(conn, parent["id"])
 
+    # Queued jobs built on the revoked subtree's route rows are voided.
+    voided_jobs = _void_routes_jobs(
+        conn, [r["id"] for r in route_rows], "route_offline"
+    )
+
     # Trials whose original routes vanish with the subtree end immediately.
     ended_trials = _end_active_trials(
         conn, route_ids=[r["id"] for r in route_rows],
@@ -377,6 +384,7 @@ def revoke_delegation(
             "revoked_subtree": subtree_ids,
             "routes_offlined": [r["path"] for r in route_rows],
             "ended_trials": ended_trials,
+            "voided_jobs": voided_jobs,
             "config_version": version,
         },
     )
@@ -431,6 +439,10 @@ def publish_route(
     )
     version = _record_config_version(conn, "route.publish")
     _invalidate_pending(conn, owner["id"])
+    # A new formal target can satisfy (or unsnarl) jobs that were waiting on
+    # it; re-run the release pass before this transaction commits.
+    _voidable_waiting_jobs(conn)
+    released = _release_jobs(conn, actor)
     _audit(
         conn,
         "route.publish",
@@ -441,6 +453,7 @@ def publish_route(
             "backend_id": backend_id,
             "delegation_id": owner["id"],
             "config_version": version,
+            "released_jobs": [p["job_id"] for p in released],
         },
     )
     return route_dict(
@@ -477,6 +490,10 @@ def offline_route(conn: sqlite3.Connection, actor: Actor, raw_path: str) -> dict
     ended_trials = _end_active_trials(
         conn, route_ids=[row["id"]], cause="route_offline", actor=actor
     )
+    # Waiting jobs pinned to this original route row are voided for good;
+    # started jobs keep their permit and slots.
+    voided_jobs = _void_routes_jobs(conn, [row["id"]], "route_offline")
+    released = _release_jobs(conn, actor)
     _audit(
         conn,
         "route.offline",
@@ -487,6 +504,8 @@ def offline_route(conn: sqlite3.Connection, actor: Actor, raw_path: str) -> dict
             "delegation_id": owner["id"],
             "config_version": version,
             "ended_trials": ended_trials,
+            "voided_jobs": voided_jobs,
+            "released_jobs": [p["job_id"] for p in released],
         },
     )
     return route_dict(
@@ -772,6 +791,11 @@ def confirm_transfer(
         conn, delegation_id=delegation["id"],
         cause="delegation_handover", actor=actor,
     )
+    # Waiting jobs built on the old team's direct route rows are voided and
+    # never revived (not by route republication, not by handing back).
+    # Started jobs keep their permit, slots and owning team.
+    voided_jobs = _void_delegation_jobs(conn, delegation["id"])
+    released = _release_jobs(conn, actor)
     _audit(
         conn,
         "transfer.confirm",
@@ -781,6 +805,8 @@ def confirm_transfer(
             "delegation_id": delegation["id"],
             "from_team_id": proposal["from_team_id"],
             "to_team_id": proposal["to_team_id"],
+            "voided_jobs": voided_jobs,
+            "released_jobs": [p["job_id"] for p in released],
         },
     )
     return proposal_dict(_get_proposal(conn, proposal_id))
@@ -1131,12 +1157,16 @@ def drain_backend(conn: sqlite3.Connection, actor: Actor, backend_id: str) -> di
         (backend_id,),
     )
     _audit(conn, "backend.drain", actor, {"backend_id": backend_id})
+    # Draining forbids any new permit on this backend: jobs already waiting
+    # on it stay waiting (they never block decommissioning), but a release
+    # pass must not pick them up now.
+    _release_jobs(conn, actor)
     return backend_dict(_get_backend(conn, backend_id))
 
 
 def _decommission_blockers(
     conn: sqlite3.Connection, backend_id: str
-) -> tuple[list[dict], list[dict], list[str]]:
+) -> tuple[list[dict], list[dict], list[str], list[dict]]:
     """What still prevents decommissioning *backend_id* right now.
 
     * ``blocking_routes``: active origin routes pointing at the backend.
@@ -1152,6 +1182,9 @@ def _decommission_blockers(
       credentials can still resolve to the backend.  Only the affected
       paths are listed, never the credentials themselves.  A trial as
       such never blocks — only live credentials do.
+    * ``blocking_jobs``: started, unfinished export jobs still holding
+      processing slots on the backend.  Waiting jobs never block
+      decommissioning; a drained backend simply issues no new permits.
     """
     blocking_routes = [
         route_dict(r)
@@ -1191,8 +1224,11 @@ def _decommission_blockers(
                         "blocked_paths": sorted(bad_paths),
                     }
                 )
-    return blocking_routes, blocking_replicas, _credential_blocking_paths(
-        conn, backend_id
+    return (
+        blocking_routes,
+        blocking_replicas,
+        _credential_blocking_paths(conn, backend_id),
+        _job_blocking_backends(conn, backend_id),
     )
 
 
@@ -1223,21 +1259,21 @@ def decommission_backend(
             f"backend '{backend_id}' is already decommissioned",
         )
 
-    blocking_routes, blocking_replicas, blocking_cred_paths = _decommission_blockers(
-        conn, backend_id
-    )
-    if blocking_routes or blocking_replicas or blocking_cred_paths:
+    (blocking_routes, blocking_replicas, blocking_cred_paths,
+     blocking_jobs) = _decommission_blockers(conn, backend_id)
+    if blocking_routes or blocking_replicas or blocking_cred_paths or blocking_jobs:
         raise ServiceError(
             409,
             "backend_in_use",
             "backend is still reachable: resolve the blocking origin routes, "
             "wait for the blocking replicas to acknowledge a version that no "
-            "longer contains it, and let the issued session credentials that "
-            "still resolve to it expire",
+            "longer contains it, let the issued session credentials that "
+            "still resolve to it expire, and let started export jobs finish",
             extra={
                 "blocking_routes": blocking_routes,
                 "blocking_replicas": blocking_replicas,
                 "blocking_credential_paths": blocking_cred_paths,
+                "blocking_jobs": blocking_jobs,
             },
         )
 
@@ -1268,7 +1304,21 @@ def list_backends(conn: sqlite3.Connection) -> list[dict]:
                 "decommissioned_at": None,
             },
         )
-    return [known[k] for k in sorted(known)]
+    capacities = {
+        r["backend_id"]: r["slots"]
+        for r in conn.execute("SELECT * FROM backend_capacities").fetchall()
+    }
+    used = _slots_in_use(conn)
+    out = []
+    for k in sorted(known):
+        row = _capacity_row(conn, k)
+        out.append({
+            **known[k],
+            "slots": capacities.get(k),
+            "slots_in_use": used.get(k, 0),
+            "capacity_registered": row is not None,
+        })
+    return out
 
 
 def backend_status(conn: sqlite3.Connection, backend_id: str) -> dict:
@@ -1290,16 +1340,754 @@ def backend_status(conn: sqlite3.Connection, backend_id: str) -> dict:
         "active_routes": active_routes,
     }
     if row is not None and row["status"] == "draining":
-        blocking_routes, blocking_replicas, blocking_cred_paths = (
-            _decommission_blockers(conn, backend_id)
-        )
+        (blocking_routes, blocking_replicas, blocking_cred_paths,
+         blocking_jobs) = _decommission_blockers(conn, backend_id)
         out["blocking_routes"] = blocking_routes
         out["blocking_replicas"] = blocking_replicas
         out["blocking_credential_paths"] = blocking_cred_paths
+        out["blocking_jobs"] = blocking_jobs
         out["decommission_ready"] = not (
             blocking_routes or blocking_replicas or blocking_cred_paths
+            or blocking_jobs
         )
     return out
+
+
+# ----- export-job queue and start permits ---------------------------------
+#
+# Teams submit export jobs against their *own* direct active exact routes,
+# asking for a positive number of backend processing slots per path.  The
+# router only hands out start permits: it never runs a job and never calls
+# a backend.
+#
+# * A backend's slot total is set by an administrator and is stored in
+#   ``backend_capacities``.  A backend without a registered capacity can
+#   never be started against (its jobs stay out of the queue and do not
+#   affect anyone else).
+# * Requirements are evaluated against the *current formal target* of each
+#   original route row; several paths pointing at the same backend add up.
+#   The pinned route row is what makes an offline route or a direct
+#   delegation handover void a waiting job forever (republishing the path
+#   or handing it back never revives it).
+# * Waiting jobs are released strictly in first-submission order.  A job
+#   starts only when *every* target can grant its full demand; while it
+#   waits, the slots it needs on the other targets are held back from later
+#   jobs, which may still use everything else (including slack above the
+#   earlier job's demand on the same backend).
+# * Everything (queue order, permits, finishes, voiding) is persisted, and
+#   every mutation re-runs the release pass inside the same serialized
+#   write transaction, so callers never wait for a new submission to see
+#   the effect of their own change.
+
+JOB_STATUSES = ("waiting", "started", "finished", "withdrawn", "voided")
+
+_TERMINAL_JOB_STATUSES = ("finished", "withdrawn", "voided")
+
+
+def _get_job(conn: sqlite3.Connection, job_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise ServiceError(404, "job_not_found", f"job {job_id} does not exist")
+    return row
+
+
+def _job_find_by_ticket(
+    conn: sqlite3.Connection, team_id: int, ticket: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM jobs WHERE team_id = ? AND ticket = ?", (team_id, ticket)
+    ).fetchone()
+
+
+def _job_paths(conn: sqlite3.Connection, job_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM job_paths WHERE job_id = ? ORDER BY path", (job_id,)
+    ).fetchall()
+
+
+def _job_permit(conn: sqlite3.Connection, job_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM permits WHERE job_id = ?", (job_id,)
+    ).fetchone()
+
+
+def _permit_paths(conn: sqlite3.Connection, permit_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM permit_paths WHERE permit_id = ? ORDER BY path",
+        (permit_id,),
+    ).fetchall()
+
+
+def _permit_dict(conn: sqlite3.Connection, permit: sqlite3.Row) -> dict:
+    paths = _permit_paths(conn, permit["id"])
+    demand: dict[str, int] = defaultdict(int)
+    for p in paths:
+        demand[p["backend_id"]] += p["slots"]
+    return {
+        "permit_id": permit["id"],
+        "job_id": permit["job_id"],
+        "team_id": permit["team_id"],
+        "created_at": permit["created_at"],
+        "paths": [
+            {
+                "path": p["path"],
+                "backend_id": p["backend_id"],
+                "slots": p["slots"],
+            }
+            for p in paths
+        ],
+        "by_backend": [
+            {"backend_id": b, "slots": demand[b]} for b in sorted(demand)
+        ],
+    }
+
+
+def _job_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    permit = _job_permit(conn, row["id"])
+    requirements = _job_paths(conn, row["id"])
+    demand: dict[str, int] = defaultdict(int)
+    targets: dict[str, str] = {}
+    for p in requirements:
+        route = conn.execute(
+            "SELECT backend_id FROM routes WHERE id = ?", (p["route_id"],)
+        ).fetchone()
+        if route is not None:
+            targets[p["path"]] = route["backend_id"]
+            demand[route["backend_id"]] += p["slots"]
+    queue_position = None
+    blocked_reason = None
+    blocked_backends: list[str] = []
+    if row["status"] == "waiting":
+        queue_position = conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status = 'waiting' AND id < ?",
+            (row["id"],),
+        ).fetchone()["n"] + 1
+        state, current_demand = _job_release_state(conn, row)
+        if state == "ineligible":
+            blocked_reason = "target_unavailable"
+            blocked_backends = [
+                b for b in current_demand if _backend_usable(conn, b) is not None
+            ]
+        elif state == "over":
+            blocked_reason = "demand_exceeds_capacity"
+            blocked_backends = [
+                b for b in current_demand
+                if current_demand[b] > _capacity_row(conn, b)["slots"]
+            ]
+        elif state == "queued":
+            blocked_reason = "waiting_for_slots"
+    return {
+        **job_dict(row),
+        "queue_position": queue_position,
+        "blocked_reason": blocked_reason,
+        "blocked_backends": sorted(blocked_backends),
+        "requirements": [
+            {
+                "path": p["path"],
+                "route_id": p["route_id"],
+                "slots": p["slots"],
+                "current_backend_id": targets.get(p["path"]),
+            }
+            for p in requirements
+        ],
+        # Current formal demand by backend (what the release pass evaluates).
+        "demand_by_backend": [
+            {"backend_id": b, "slots": demand[b]} for b in sorted(demand)
+        ],
+        "permit": None if permit is None else _permit_dict(conn, permit),
+    }
+
+
+def _job_requirement_hash(requirements: list[tuple[str, int]]) -> str:
+    payload = json.dumps(
+        sorted([[path, slots] for path, slots in requirements]),
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _capacity_row(conn: sqlite3.Connection, backend_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM backend_capacities WHERE backend_id = ?", (backend_id,)
+    ).fetchone()
+
+
+def _slots_in_use(conn: sqlite3.Connection) -> dict[str, int]:
+    """Slots actually held by started, unfinished jobs, per backend."""
+    used: dict[str, int] = defaultdict(int)
+    for r in conn.execute(
+        "SELECT pp.backend_id, SUM(pp.slots) AS slots FROM permit_paths pp "
+        "JOIN permits perm ON perm.id = pp.permit_id "
+        "JOIN jobs j ON j.id = perm.job_id "
+        "WHERE j.status = 'started' GROUP BY pp.backend_id"
+    ).fetchall():
+        used[r["backend_id"]] += r["slots"]
+    return used
+
+
+def _backend_usable(conn: sqlite3.Connection, backend_id: str) -> str | None:
+    """Why *backend_id* cannot grant a start permit right now, if at all."""
+    if _capacity_row(conn, backend_id) is None:
+        return "capacity_unknown"
+    backend = _get_backend(conn, backend_id)
+    if backend is not None:
+        return "backend_" + backend["status"]
+    return None
+
+
+def _job_demand(conn: sqlite3.Connection, job: sqlite3.Row) -> dict[str, int] | None:
+    """Slot demand grouped by each requirement's current formal target.
+
+    ``None`` means the job's original route or its delegation is gone; such
+    a waiting job is voided forever.  A target that is unregistered,
+    draining or decommissioned does *not* void the job (it only keeps it
+    out of release), so usability is evaluated separately in
+    :func:`_job_release_state`.
+    """
+    demand: dict[str, int] = defaultdict(int)
+    for p in _job_paths(conn, job["id"]):
+        live = conn.execute(
+            "SELECT r.status AS route_status, r.backend_id, d.status AS "
+            "delegation_status FROM routes r "
+            "JOIN delegations d ON d.id = r.delegation_id WHERE r.id = ?",
+            (p["route_id"],),
+        ).fetchone()
+        if (
+            live is None
+            or live["route_status"] != "active"
+            or live["delegation_status"] != "active"
+        ):
+            return None
+        demand[live["backend_id"]] += p["slots"]
+    return dict(demand)
+
+
+def _job_release_state(
+    conn: sqlite3.Connection, job: sqlite3.Row
+) -> tuple[str, dict[str, int]]:
+    """Classify a waiting job for the release pass.
+
+    ``void``      original route/delegation is gone -> void it for good.
+    ``ineligible`` a target is unregistered/draining/decommissioned -> the
+                  job takes no part in release and holds nothing back.
+    ``over``      total demand on one backend exceeds its limit -> likewise
+                  excluded, never blocking later jobs.
+    ``queued``    usable and within limits: it competes for slots in order.
+    """
+    demand = _job_demand(conn, job)
+    if demand is None:
+        return "void", {}
+    for backend_id in demand:
+        if _backend_usable(conn, backend_id) is not None:
+            return "ineligible", demand
+    capacities = {
+        b: _capacity_row(conn, b)["slots"] for b in demand
+    }
+    if any(demand[b] > capacities[b] for b in demand):
+        return "over", demand
+    return "queued", demand
+
+
+def _voidable_waiting_jobs(
+    conn: sqlite3.Connection, job_ids: list[int] | None = None
+) -> list[int]:
+    """Waiting jobs whose pinned route row or delegation is gone."""
+    sql = "SELECT * FROM jobs WHERE status = 'waiting'"
+    params: list = []
+    if job_ids:
+        sql += f" AND id IN ({','.join('?' for _ in job_ids)})"
+        params = list(job_ids)
+    ready = [r for r in conn.execute(sql, params).fetchall()
+             if _job_demand(conn, r) is None]
+    return _void_jobs(conn, [r["id"] for r in ready], "route_or_delegation_gone")
+
+
+def _void_jobs(conn: sqlite3.Connection, job_ids: list[int], reason: str) -> list[int]:
+    voided = []
+    for job_id in job_ids:
+        cur = conn.execute(
+            "UPDATE jobs SET status = 'voided', voided_at = datetime('now'), "
+            "void_reason = ? WHERE id = ? AND status = 'waiting'",
+            (reason, job_id),
+        )
+        if cur.rowcount:
+            voided.append(job_id)
+    return voided
+
+
+def _void_routes_jobs(
+    conn: sqlite3.Connection, route_ids: list[int], reason: str
+) -> list[int]:
+    """Void *waiting* jobs built on any of the given original route rows."""
+    if not route_ids:
+        return []
+    ids: set[int] = set()
+    placeholders = ",".join("?" for _ in route_ids)
+    for r in conn.execute(
+        f"SELECT DISTINCT job_id FROM job_paths WHERE route_id IN ({placeholders})",
+        route_ids,
+    ).fetchall():
+        ids.add(r["job_id"])
+    return _void_jobs(conn, sorted(ids), reason)
+
+
+def _void_delegation_jobs(conn: sqlite3.Connection, delegation_id: int) -> list[int]:
+    """Void *waiting* jobs whose original route belongs to a delegation.
+
+    Used on a confirmed handover: even a handover (or a later handover back)
+    must not revive a waiting job built on the old team's route rows.
+    """
+    ids: set[int] = set()
+    for r in conn.execute(
+        "SELECT DISTINCT jp.job_id FROM job_paths jp JOIN routes r "
+        "ON r.id = jp.route_id JOIN jobs j ON j.id = jp.job_id "
+        "WHERE r.delegation_id = ? AND j.status = 'waiting'",
+        (delegation_id,),
+    ).fetchall():
+        ids.add(r["job_id"])
+    return _void_jobs(conn, sorted(ids), "delegation_handover")
+
+
+def _release_jobs(conn: sqlite3.Connection, actor: Actor) -> list[dict]:
+    """Run the release pass over all waiting jobs, in first-submit order.
+
+    Returns the permits issued during this pass.  The pass starts from the
+    slots actually held by started jobs and walks waiting jobs in ``id``
+    order (= first submission order).  Must run in the caller's serialized
+    write transaction together with whatever change triggered it.
+    """
+    used = _slots_in_use(conn)
+    capacities = {
+        r["backend_id"]: r["slots"]
+        for r in conn.execute("SELECT * FROM backend_capacities").fetchall()
+    }
+    # Slots on each backend already promised (held back) to an earlier job
+    # that cannot start yet.  Later jobs may still take the slack above it;
+    # actual use and pledges are summed so a release can never oversubscribe.
+    pledged: dict[str, int] = defaultdict(int)
+    issued: list[dict] = []
+
+    for job in conn.execute(
+        "SELECT * FROM jobs WHERE status = 'waiting' ORDER BY id"
+    ).fetchall():
+        state, demand = _job_release_state(conn, job)
+        if state == "void":
+            # A target went away between submissions; the job is voided
+            # (and never revived) without affecting anyone else.
+            _void_jobs(conn, [job["id"]], "route_or_delegation_gone")
+            continue
+        # A target that cannot be started against right now, or a single
+        # backend demand above its limit, keeps the job out of release and
+        # holds nothing back, exactly like any other unrelated waiting job.
+        if state != "queued":
+            continue
+        lacking = [
+            b for b, need in demand.items()
+            if used.get(b, 0) + pledged.get(b, 0) + need > capacities.get(b, 0)
+        ]
+        if lacking:
+            # Hold this job's whole demand on every target (including the
+            # ones it could already get) so later jobs cannot steal slots it
+            # will need once the lacking target frees up.
+            for b, need in demand.items():
+                pledged[b] += need
+            continue
+
+        _issue_permit(conn, job, actor)
+        for b, need in demand.items():
+            used[b] = used.get(b, 0) + need
+        issued.append(_permit_dict(conn, _job_permit(conn, job["id"])))
+    return issued
+
+
+def _issue_permit(conn: sqlite3.Connection, job: sqlite3.Row, actor: Actor) -> int:
+    """Fix the permit's paths, backends and slots and mark the job started.
+
+    The snapshot comes from the same read that decided the release, inside
+    one write transaction, so a permit can never be half-issued and held
+    slots never exceed the backend's capacity.
+    """
+    entries: list[tuple[str, int, str, int]] = []
+    for p in _job_paths(conn, job["id"]):
+        route = conn.execute(
+            "SELECT backend_id FROM routes WHERE id = ?", (p["route_id"],)
+        ).fetchone()
+        entries.append((p["path"], p["route_id"], route["backend_id"], p["slots"]))
+    demand: dict[str, int] = defaultdict(int)
+    for _, _, backend, slots in entries:
+        demand[backend] += slots
+    cur = conn.execute(
+        "INSERT INTO permits (job_id, team_id) VALUES (?, ?)",
+        (job["id"], job["team_id"]),
+    )
+    permit_id = cur.lastrowid
+    for path, route_id, backend_id, slots in entries:
+        conn.execute(
+            "INSERT INTO permit_paths "
+            "(permit_id, path, route_id, backend_id, slots) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (permit_id, path, route_id, backend_id, slots),
+        )
+    conn.execute(
+        "UPDATE jobs SET status = 'started', started_at = datetime('now') "
+        "WHERE id = ? AND status = 'waiting'",
+        (job["id"],),
+    )
+    _audit(
+        conn,
+        "job.start",
+        actor,
+        {
+            "job_id": job["id"],
+            "ticket": job["ticket"],
+            "team_id": job["team_id"],
+            "permit_id": permit_id,
+            "paths": [
+                {"path": path, "backend_id": backend, "slots": slots}
+                for path, _, backend, slots in entries
+            ],
+            "slots_by_backend": [
+                {"backend_id": b, "slots": demand[b]} for b in sorted(demand)
+            ],
+        },
+    )
+    return permit_id
+
+
+def submit_job(
+    conn: sqlite3.Connection,
+    actor: Actor,
+    ticket: str,
+    requirements: list[tuple[str, int]],
+) -> dict:
+    """Submit (or idempotently retry) one team ticket.
+
+    * ``ticket`` is unique within the team; a retry with identical content
+      returns the existing job untouched (it never occupies twice), while
+      reusing a ticket with different content is rejected.
+    * The paths must be the team's own direct active exact routes (a
+      sub-delegation's route is not the team's to queue) and each slot
+      count must be a positive integer.
+    """
+    if actor.is_admin or actor.team_id is None:
+        raise ServiceError(
+            403, "forbidden", "export jobs may only be submitted by a team"
+        )
+    ticket = (ticket or "").strip()
+    if not ticket or len(ticket) > 200:
+        raise ServiceError(
+            422, "invalid_ticket",
+            "ticket must be a non-empty string (<=200 chars)",
+        )
+    if not requirements:
+        raise ServiceError(
+            422, "invalid_requirements", "a job needs at least one path"
+        )
+    if len(requirements) > 200:
+        raise ServiceError(
+            422, "invalid_requirements", "a job covers at most 200 paths"
+        )
+
+    normalized: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for raw_path, raw_slots in requirements:
+        try:
+            path = normalize(raw_path)
+        except InvalidPath as exc:
+            raise ServiceError(422, "invalid_path", str(exc))
+        if isinstance(raw_slots, bool) or not isinstance(raw_slots, int) or raw_slots <= 0:
+            raise ServiceError(
+                422, "invalid_slots",
+                f"slots for {path} must be a positive integer",
+            )
+        if path in seen:
+            raise ServiceError(
+                422, "duplicate_path", f"duplicate path in the job: {path}"
+            )
+        seen.add(path)
+        normalized.append((path, raw_slots))
+
+    requirement_hash = _job_requirement_hash(normalized)
+    existing = _job_find_by_ticket(conn, actor.team_id, ticket)
+    if existing is not None:
+        if existing["request_hash"] != requirement_hash:
+            raise ServiceError(
+                409,
+                "ticket_conflict",
+                f"ticket '{ticket}' already exists with different requirements; "
+                "use a new ticket for a changed job",
+            )
+        # Same ticket, same content: idempotent retry, never a second
+        # occupancy.  A release pass still runs so the retry reflects any
+        # capacity/route change since the first submission.
+        _voidable_waiting_jobs(conn)
+        _release_jobs(conn, actor)
+        return _job_dict(conn, _get_job(conn, existing["id"])) | {
+            "deduplicated": True
+        }
+
+    # Every path must be an active exact route *directly* managed by the
+    # submitting team's own delegation.
+    bad: list[str] = []
+    route_ids: dict[str, int] = {}
+    for path, _slots in normalized:
+        route = conn.execute(
+            "SELECT r.*, d.team_id AS owner_team_id, d.parent_id AS owner_parent "
+            "FROM routes r JOIN delegations d ON d.id = r.delegation_id "
+            "WHERE r.path = ? AND r.status = 'active'",
+            (path,),
+        ).fetchone()
+        if route is None or route["owner_team_id"] != actor.team_id:
+            bad.append(path)
+        else:
+            route_ids[path] = route["id"]
+    if bad:
+        raise ServiceError(
+            409,
+            "not_direct_active_routes",
+            "every job path must be an active exact route directly managed by "
+            "the submitting team; offending: " + ", ".join(sorted(bad)),
+            extra={"paths": sorted(bad)},
+        )
+
+    cur = conn.execute(
+        "INSERT INTO jobs (team_id, ticket, request_hash) VALUES (?, ?, ?)",
+        (actor.team_id, ticket, requirement_hash),
+    )
+    job_id = cur.lastrowid
+    for path, slots in normalized:
+        conn.execute(
+            "INSERT INTO job_paths (job_id, path, route_id, slots) "
+            "VALUES (?, ?, ?, ?)",
+            (job_id, path, route_ids[path], slots),
+        )
+    _audit(
+        conn,
+        "job.submit",
+        actor,
+        {
+            "job_id": job_id,
+            "ticket": ticket,
+            "team_id": actor.team_id,
+            "requirements": [
+                {"path": path, "slots": slots} for path, slots in normalized
+            ],
+        },
+    )
+    _voidable_waiting_jobs(conn)
+    _release_jobs(conn, actor)
+    return _job_dict(conn, _get_job(conn, job_id)) | {"deduplicated": False}
+
+
+def list_jobs(
+    conn: sqlite3.Connection,
+    actor: Actor,
+    team_id: int | None = None,
+    status: str | None = None,
+) -> list[dict]:
+    """A team sees its own tickets; the admin sees every ticket."""
+    sql = "SELECT * FROM jobs WHERE 1=1"
+    params: list = []
+    if actor.is_admin:
+        if team_id is not None:
+            sql += " AND team_id = ?"
+            params.append(team_id)
+    else:
+        sql += " AND team_id = ?"
+        params.append(actor.team_id)
+    if status is not None:
+        if status not in JOB_STATUSES:
+            raise ServiceError(422, "invalid_status", "unknown job status")
+        sql += " AND status = ?"
+        params.append(status)
+    sql += " ORDER BY id"
+    return [_job_dict(conn, r) for r in conn.execute(sql, params).fetchall()]
+
+
+def job_detail(conn: sqlite3.Connection, actor: Actor, job_id: int) -> dict:
+    job = _get_job(conn, job_id)
+    if not actor.is_admin and actor.team_id != job["team_id"]:
+        raise ServiceError(404, "job_not_found", f"job {job_id} does not exist")
+    return _job_dict(conn, job)
+
+
+def withdraw_job(conn: sqlite3.Connection, actor: Actor, job_id: int) -> dict:
+    """Withdraw a not-yet-started job; a started job must be finished."""
+    job = _get_job(conn, job_id)
+    if not actor.is_admin and actor.team_id != job["team_id"]:
+        raise ServiceError(404, "job_not_found", f"job {job_id} does not exist")
+    if job["status"] != "waiting":
+        raise ServiceError(
+            409,
+            "job_not_waiting",
+            f"job is {job['status']}; only a waiting job can be withdrawn",
+        )
+    conn.execute(
+        "UPDATE jobs SET status = 'withdrawn', withdrawn_at = datetime('now') "
+        "WHERE id = ? AND status = 'waiting'",
+        (job_id,),
+    )
+    _audit(
+        conn, "job.withdraw", actor,
+        {"job_id": job_id, "ticket": job["ticket"], "team_id": job["team_id"]},
+    )
+    _voidable_waiting_jobs(conn)
+    _release_jobs(conn, actor)
+    return _job_dict(conn, _get_job(conn, job_id))
+
+
+def finish_job(conn: sqlite3.Connection, actor: Actor, job_id: int) -> dict:
+    """Confirm a started job is over, returning every slot exactly once.
+
+    The owning team must confirm (even after a handover or route change);
+    repeating the confirmation is an idempotent no-op that never returns
+    slots twice.  Finishing re-runs the release pass immediately.
+    """
+    job = _get_job(conn, job_id)
+    if not actor.is_admin and actor.team_id != job["team_id"]:
+        raise ServiceError(404, "job_not_found", f"job {job_id} does not exist")
+    if job["status"] in ("finished", "withdrawn", "voided"):
+        # Idempotent: no second return of slots, no extra state change.  The
+        # release pass still runs so the caller sees the current queue.
+        _voidable_waiting_jobs(conn)
+        _release_jobs(conn, actor)
+        return _job_dict(conn, job)
+    if job["status"] != "started":
+        raise ServiceError(
+            409,
+            "job_not_started",
+            f"job is {job['status']}; only a started job can be finished",
+        )
+    if not actor.is_admin and actor.team_id != job["team_id"]:
+        raise ServiceError(
+            403,
+            "forbidden",
+            "only the job's owning team (or a site admin) may finish it",
+        )
+    cur = conn.execute(
+        "UPDATE jobs SET status = 'finished', finished_at = datetime('now') "
+        "WHERE id = ? AND status = 'started'",
+        (job_id,),
+    )
+    if cur.rowcount:
+        _audit(
+            conn, "job.finish", actor,
+            {"job_id": job_id, "ticket": job["ticket"], "team_id": job["team_id"]},
+        )
+    _voidable_waiting_jobs(conn)
+    _release_jobs(conn, actor)
+    return _job_dict(conn, _get_job(conn, job_id))
+
+
+def set_backend_capacity(
+    conn: sqlite3.Connection, actor: Actor, backend_id: str, slots: int
+) -> dict:
+    """Set a backend's processing-slot total (admin only).
+
+    The total may never drop below the slots held by started, unfinished
+    jobs.  Lowering (or registering) capacity re-runs the release pass at
+    once, within the same transaction.
+    """
+    if not actor.is_admin:
+        raise ServiceError(
+            403, "forbidden", "only site admins may set backend capacity"
+        )
+    backend_id = _validate_backend_id(backend_id)
+    if isinstance(slots, bool) or not isinstance(slots, int) or slots < 0:
+        raise ServiceError(
+            422, "invalid_capacity", "slots must be a non-negative integer"
+        )
+    used = _slots_in_use(conn).get(backend_id, 0)
+    if slots < used:
+        raise ServiceError(
+            409,
+            "capacity_below_usage",
+            f"backend '{backend_id}' has {used} slot(s) held by started jobs; "
+            "the total may not drop below that",
+            extra={"backend_id": backend_id, "slots_in_use": used},
+        )
+    row = _capacity_row(conn, backend_id)
+    if row is None:
+        conn.execute(
+            "INSERT INTO backend_capacities (backend_id, slots) VALUES (?, ?)",
+            (backend_id, slots),
+        )
+    else:
+        conn.execute(
+            "UPDATE backend_capacities SET slots = ?, updated_at = datetime('now') "
+            "WHERE backend_id = ?",
+            (slots, backend_id),
+        )
+    _audit(
+        conn, "backend.capacity", actor,
+        {"backend_id": backend_id, "slots": slots,
+         "previous_slots": None if row is None else row["slots"]},
+    )
+    _voidable_waiting_jobs(conn)
+    _release_jobs(conn, actor)
+    return backend_capacity_detail(conn, backend_id)
+
+
+def backend_capacity_detail(conn: sqlite3.Connection, backend_id: str) -> dict:
+    backend_id = _validate_backend_id(backend_id)
+    row = _capacity_row(conn, backend_id)
+    return {
+        "backend_id": backend_id,
+        "slots": None if row is None else row["slots"],
+        "registered": row is not None,
+        "slots_in_use": _slots_in_use(conn).get(backend_id, 0),
+        "updated_at": None if row is None else row["updated_at"],
+    }
+
+
+def list_backend_capacities(conn: sqlite3.Connection) -> list[dict]:
+    known = {
+        r["backend_id"]: r["slots"]
+        for r in conn.execute("SELECT * FROM backend_capacities").fetchall()
+    }
+    for r in conn.execute(
+        "SELECT DISTINCT backend_id FROM routes WHERE status = 'active'"
+    ).fetchall():
+        known.setdefault(r["backend_id"], None)
+    for r in conn.execute(
+        "SELECT DISTINCT backend_id FROM permit_paths"
+    ).fetchall():
+        known.setdefault(r["backend_id"], None)
+    used = _slots_in_use(conn)
+    return [
+        {
+            "backend_id": b,
+            "slots": known[b],
+            "registered": known[b] is not None,
+            "slots_in_use": used.get(b, 0),
+        }
+        for b in sorted(known)
+    ]
+
+
+def _job_blocking_backends(conn: sqlite3.Connection, backend_id: str) -> list[dict]:
+    """Started, unfinished jobs still holding slots on *backend_id*.
+
+    Only started jobs block decommissioning; a waiting job never does.
+    """
+    rows = conn.execute(
+        "SELECT j.id, j.ticket, j.team_id, p.path, p.slots FROM jobs j "
+        "JOIN permits perm ON perm.job_id = j.id "
+        "JOIN permit_paths p ON p.permit_id = perm.id "
+        "WHERE j.status = 'started' AND p.backend_id = ? "
+        "ORDER BY j.id, p.path",
+        (backend_id,),
+    ).fetchall()
+    grouped: dict[int, dict] = {}
+    for r in rows:
+        job = grouped.setdefault(
+            r["id"],
+            {"job_id": r["id"], "ticket": r["ticket"],
+             "team_id": r["team_id"], "slots": 0, "paths": []},
+        )
+        job["slots"] += r["slots"]
+        job["paths"].append({"path": r["path"], "slots": r["slots"]})
+    return [grouped[k] for k in sorted(grouped)]
 
 
 # ----- cross-path gray trials (origin-only) -------------------------------
@@ -1689,6 +2477,10 @@ def promote_trial(conn: sqlite3.Connection, actor: Actor, trial_id: int) -> dict
         "WHERE id = ?",
         (trial_id,),
     )
+    # A promoted group retargets formal routes, so waiting demand changes
+    # (started jobs keep their permits untouched).
+    _voidable_waiting_jobs(conn)
+    released = _release_jobs(conn, actor)
     _audit(
         conn,
         "trial.promote",
@@ -1698,6 +2490,7 @@ def promote_trial(conn: sqlite3.Connection, actor: Actor, trial_id: int) -> dict
             "delegation_id": delegation["id"],
             "paths": [e["path"] for e in entries],
             "config_version": version,
+            "released_jobs": [p["job_id"] for p in released],
         },
     )
     return {

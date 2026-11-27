@@ -75,6 +75,38 @@
     已排空的正式后端迁出）；排空不影响已发凭据。签发、转正、撤销与后端
     状态变更都在串行写事务内完成，凭据与正式配置永远不依赖未提交状态；
     试运行与凭据全部落库，重启后保持效力。
+13. **导出作业排队与开工凭单（不执行作业）**：本服务只管理**开工凭单**，
+    不实际执行导出作业、也不调用后端。
+    - 管理员为每个后端登记**可同时占用的处理位总数**（`PUT
+      /backends/{id}/capacity`）；未登记容量的后端一律不可开工。总数
+      **不得降到已放行且未结束作业实际占用的合计以下**（`capacity_below_usage`）。
+    - 团队用**本团队唯一**的工单号提交，列出**本团队直属**（非子委托）的
+      **在役正式精确路径**及每条需要的正整数处理位。同一工单号 + 完全相同
+      内容的重试是幂等重试（不重复占位、返回既有工单与 `deduplicated`）；
+      重用同一工单号但内容变化一律拒绝（`ticket_conflict`）。
+    - 等待期间需求按**原路由行当前的正式目标**计算，多个路径指向同一后端时
+      处理位**相加**。任一目标未登记容量、已排空或已下线，或单份工单对某
+      后端的总需求超过其上限，该工单**暂不参与放行**，既不占位也不影响
+      其他工单。工单固定**原路由行**：路径下线或直属委托换任后，受影响的
+      **等待工单作废**（`voided`，含原因），路径重建或原团队接回都**不恢复**。
+    - 参与放行的工单按**首次提交顺序**（持久化的自增 id）享有优先权。一份
+      工单只有在**所有目标**都能给足处理位时才开工；某个目标暂时不够时，
+      它在**其他目标上需要且目前空闲**的位置也留着（不发给后来的工单）。
+      后来的工单可以使用剩下的位置，**包括同一后端上超出前序工单需求的
+      空位**；但不得占据前序等待工单已预留（pledge）的位置，从而不会造成
+      超额或饿死。
+    - 开工凭单给出**固定的路径、后端与占用数量**快照（可能按路径有多条）。
+      路由换目标、下线路由、委托换任或后端排空/下线都**不会挪走**已占用的
+      处理位；已开工的作业仍由**原团队**确认结束。团队可查询自己的工单
+      （管理员可查全部）、撤回**未开工**工单（开工后须结束），或确认已开工
+      作业结束并归还处理位；**重复确认**是幂等空操作，绝不重复归还。
+    - 工单提交、撤回、结束、容量变化、路由发布/下线、撤销委托、换任确认、
+      试运行转正与后端排空都在**同一串行写事务内**立即重跑放行，结果当次
+      可见，无需等下一份工单提交。后端排空后不再签发占用它的凭单；已有作业
+      可以正常结束。下线检查在原有阻挡之外，**再阻止仍有未结束作业的后端
+      下线并在 `blocking_jobs` 中指出阻挡的工单**；**等待工单本身不阻挡**。
+      并发的放行/归还/转正/换任/排空不会产生半份凭单、超额或丢失实际占用；
+      排队顺序、凭单与占用全部落库，重启后保留。
 
 ## 目录结构
 
@@ -86,6 +118,7 @@ app/
   main.py        # FastAPI 装配、鉴权与端点
 tests/
   test_api.py    # 34 个端到端规则测试（含增量下发、安全下线、灰度试运行与并发）
+  test_jobs.py   # 17 个导出作业排队/放行/凭单/容量/下线阻挡/并发测试
   smoke_live.py  # 针对真实 uvicorn 进程的全生命周期冒烟脚本
 run.sh           # 本地启动脚本
 ```
@@ -132,7 +165,7 @@ ROUTER_DB=/tmp/x.db PORT=9000 ./run.sh
 | `POST /replicas/{id}/ack` | 副本持久化安装后回报确认（体：`version`；单调、幂等、按副本隔离） |
 | `POST /replicas/{id}/reset` | 管理员重置确认游标（抹盘副本重新引导用） |
 | `POST /backends/drain` | 管理员将后端置为排空（体：`backend_id`；已有路由不中断，禁止新发布） |
-| `POST /backends/decommission` | 原子校验并完成下线；未满足时 409 返回 `blocking_routes` / `blocking_replicas` / `blocking_credential_paths` |
+| `POST /backends/decommission` | 原子校验并完成下线；未满足时 409 返回 `blocking_routes` / `blocking_replicas` / `blocking_credential_paths` / `blocking_jobs` |
 | `GET /backends` / `GET /backends/status?backend_id=` | 后端生命周期列表 / 详情（含下线阻挡预览） |
 | `POST /trials` | 开启跨路径试运行（体：`delegation_id`, `entries[{path, candidate_backend}]`, `ratio`, `credential_ttl_seconds`；限源站，不产生配置版本） |
 | `GET /trials?delegation_id=&status=` / `GET /trials/{id}` | 试运行列表 / 详情（含条目与已发凭据数） |
@@ -142,6 +175,13 @@ ROUTER_DB=/tmp/x.db PORT=9000 ./run.sh
 | `POST /trials/{id}/credentials` | **访客领取会话凭据**（无需身份头）：按当前比例为整个会话选定一侧并快照目标，固定期限 |
 | `GET /credentials/{token}` | 凭据详情：侧别、期限、快照目标、仍有效路径 / 已永久失去路径 |
 | `GET /resolve?path=&credential=` | 带凭据解析：命中返回签发时该侧目标；无效/过期/不覆盖/路径已失分别返回 `credential_invalid` / `credential_expired` / `path_not_covered` / `credential_path_lost`，绝不回退普通解析 |
+| `PUT /backends/{id}/capacity` | 管理员设置后端处理位总数（体：`slots`；不得低于已开工占用；旧式 `POST /backends/capacity` 亦可） |
+| `GET /backends/capacity` / `GET /backends/{id}/capacity` | 各后端容量、已占用与是否已登记 |
+| `POST /jobs` | **团队提交工单**（体：`ticket`, `paths[{path, slots}]`；同号同内容幂等，改内容 409 `ticket_conflict`） |
+| `GET /jobs` / `GET /jobs/{id}` | 团队查询自己的工单（管理员查全部，可按 `team_id`/`status` 过滤；含状态、排队位置、当前需求与开工凭单） |
+| `GET /teams/{id}/jobs` / `GET /jobs/{id}/permit` | 团队维度工单列表 / 已开工凭单（未开工会 409） |
+| `POST /jobs/{id}/withdraw` | 撤回未开工工单（已开工会 409） |
+| `POST /jobs/{id}/finish` | 确认已开工作业结束并归还处理位（重复确认幂等，不多归还；管理员也可确认） |
 
 ### 典型流程
 
@@ -224,10 +264,51 @@ curl -s localhost:8080/backends/decommission -H 'Content-Type: application/json'
 # -> 409 {"blocking_credential_paths":["/shop/cart"], ...}
 ```
 
+### 导出作业排队与开工凭单流程
+
+```bash
+# 管理员为后端登记处理位总数（未登记的后端一律不能开工）
+curl -s -X PUT localhost:8080/backends/cart-v3/capacity \
+  -H 'Content-Type: application/json' -d '{"backend_id":"cart-v3","slots":4}'
+
+# 团队用本团队唯一工单号提交：只列本团队直属的在役正式路径及需要的位数
+curl -s localhost:8080/jobs -H 'X-Actor-Team-Id: 1' \
+  -H 'Content-Type: application/json' -d '{
+  "ticket": "export-1001",
+  "paths": [{"path": "/shop/cart", "slots": 2},
+            {"path": "/shop/checkout", "slots": 1}]}'
+# -> 201 {"status":"waiting","queue_position":1,"demand_by_backend":[...],"permit":null}
+# 同一工单号 + 相同内容的重试：返回既有工单（deduplicated=true），不重复占位
+# 同一工单号 + 不同内容：409 {"error":"ticket_conflict"}
+
+# 容量/路由条件一变，放行立即重跑，无需再提交：这里会得到开工凭单
+# -> {"status":"started","permit":{"permit_id":1,
+#     "paths":[{"path":"/shop/cart","backend_id":"cart-v3","slots":2}, ...],
+#     "by_backend":[{"backend_id":"cart-v3","slots":3}]}}
+
+# 查询自己的工单 / 撤回未开工的工单
+curl -s localhost:8080/jobs -H 'X-Actor-Team-Id: 1'
+curl -s -X POST localhost:8080/jobs/1/withdraw -H 'X-Actor-Team-Id: 1'
+
+# 作业结束后确认归还（重复确认幂等，不会多归还）
+curl -s -X POST localhost:8080/jobs/1/finish -H 'X-Actor-Team-Id: 1'
+
+# 容量不得降到已开工占用以下
+curl -s -X PUT localhost:8080/backends/cart-v3/capacity \
+  -H 'Content-Type: application/json' -d '{"backend_id":"cart-v3","slots":1}'
+# -> 409 {"error":"capacity_below_usage","slots_in_use":3}
+
+# 下线检查会额外指出仍占用该后端的未结束作业（等待工单不阻挡）
+curl -s localhost:8080/backends/decommission \
+  -H 'Content-Type: application/json' -d '{"backend_id":"cart-v3"}'
+# -> 409 {"blocking_jobs":[{"job_id":1,"ticket":"export-1001", ...}], ...}
+```
+
 ## 测试
 
 ```bash
 PYTHONPATH=.vendor python3 -I tests/test_api.py          # 34 项规则/并发测试
+PYTHONPATH=.vendor python3 -I tests/test_jobs.py         # 17 项作业排队/凭单测试
 PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起服务
 ```
 
@@ -241,10 +322,21 @@ PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起�
    PYTHONPATH=.vendor python3 -I tests/test_api.py
    ```
 
+   **作业排队专项测试**（内存级，覆盖同号幂等/改号冲突、按后端合并需求、
+   单后端超限排除、先到先得与之字形预留、剩余空位可被后来者使用、容量下限、
+   撤回/结束/重复结束、重启保序、路由下线与换任作废、已开工占用不挪动、
+   排空不签发新凭单、未结束作业阻挡下线、以及提交/结束/转正/排空并发下
+   不超额、不半凭单、不丢占用）：
+
+   ```bash
+   PYTHONPATH=.vendor python3 -I tests/test_jobs.py
+   ```
+
 2. **真实进程冒烟**（完整生命周期：登记副本 → 空基线首拉 → 增量补丁 → 确认 →
-   排空 → 阻挡 → 副本追平 → 下线完成 → 禁止再发布；以及试运行创建 → 访客
+   排空 → 阻挡 → 副本追平 → 下线完成 → 禁止再发布；试运行创建 → 访客
    领取凭据 → 调比例 → 凭据解析/不回退 → 转正一次下发 → 旧后端被未过期
-   凭据阻挡下线）：
+   凭据阻挡下线；以及作业提交 → 容量登记后自动放行 → 同号幂等/改内容冲突 →
+   结束归还并唤醒下一份 → 排空不签发 → 未结束作业阻挡下线）：
 
    ```bash
    ROUTER_DB=/tmp/demo.db PORT=8077 ./run.sh &            # 用全新库文件
@@ -260,10 +352,12 @@ PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起�
    curl -s 'localhost:8077/replicas/1/patch?base_version=0'           # 版本历史保留
    curl -s localhost:8077/trials/1                         # 试运行状态保留（promoted）
    curl -s 'localhost:8077/backends/status?backend_id=cart-v1'        # 仍被未过期凭据阻挡
+   curl -s localhost:8077/jobs -H 'X-Actor-Team-Id: 4'      # 工单状态/排队/凭单保留
+   curl -s localhost:8077/backends/capacity                 # 容量与占用保留
    ```
 
-4. **交互式文档**：`http://127.0.0.1:8080/docs` 中 `replicas`、`backends`
-   与 `trials` 标签下可直接调用全部新接口。
+4. **交互式文档**：`http://127.0.0.1:8080/docs` 中 `replicas`、`backends`、
+   `trials` 与 `jobs` 标签下可直接调用全部新接口。
 
 ## 关键设计取舍
 
@@ -295,3 +389,19 @@ PYTHONPATH=.vendor python3 tests/smoke_live.py           # 需先 ./run.sh 起�
 - **结束即终态**：`ux_active_trial` 部分唯一索引保证同委托最多一组
   `active`；原路由下线、委托撤销、换任确认都在各自的写事务内把试运行置为
   `ended`（只关签发与转正，不动已发凭据），与触发变更同生同灭。
+- **凭单即快照**：作业在放行事务内一次性写入 `permits` +
+  `permit_paths`（路径、后端、处理位数），同一事务把工单置为 `started`，
+  因此不存在"半份凭单"。占用量由 `jobs.status='started'` 的凭单实时求和，
+  归还只改状态、不改凭单，重复结束幂等。已开工凭单不受后续路由换目标、
+  下线、换任、排空影响，只有**原团队**结束才释放。
+- **排队顺序即 id 顺序**：等待工单按持久化自增 `jobs.id` 排序，重启后不变；
+  每次相关变更（提交/撤回/结束/容量/路由/撤销/换任/转正/排空）都在**同一
+  `BEGIN IMMEDIATE` 事务内**重跑放行，先到先得。等待中的"预留"只是在本次
+  放行扫描里的 pledge 计算，不落库、不产生虚假占用：它保证前序等待工单
+  所需位置不会被后来者占去，同时允许后来者使用同一后端上的剩余空位。
+- **只认原路由行**：工单需求钉在 `job_paths.route_id`，因此路由下线/撤销、
+  直属委托换任都会让等待工单永久作废（`voided`），同路径重新发布或原团队
+  接回都不复活；这与试运行凭据"只认签发时的原路由行"的取舍一致。
+- **等待不阻挡下线**：下线检查额外列出 `blocking_jobs`（仅**已开工未结束**
+  的作业），等待工单不阻挡；排空后端后放行扫描自动跳过它，已有作业仍可
+  结束，符合"排空后不签发新凭单"的既有语义。

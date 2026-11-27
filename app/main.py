@@ -20,11 +20,12 @@ from .services import Actor, ServiceError
 
 app = FastAPI(
     title="Path Delegation & Route Management Service",
-    version="1.2.0",
+    version="1.3.0",
     description="Segment-aware path delegation tree with exact routes, "
     "non-disruptive handovers, versioned incremental config distribution "
-    "to edge replicas, safe backend decommissioning and origin-only "
-    "cross-path gray trials with session credentials (SQLite).",
+    "to edge replicas, safe backend decommissioning, origin-only "
+    "cross-path gray trials with session credentials, and an export-job "
+    "slot queue that issues start permits only (SQLite).",
 )
 
 
@@ -107,6 +108,29 @@ class TrialIn(BaseModel):
 
 class RatioIn(BaseModel):
     ratio: int = Field(ge=0, le=100)
+
+
+class CapacityIn(BaseModel):
+    backend_id: str | None = Field(default=None, min_length=1, max_length=200)
+    slots: int | None = Field(default=None, ge=0, examples=[4])
+    total_slots: int | None = Field(default=None, ge=0)
+    capacity: int | None = Field(default=None, ge=0)
+
+
+class JobPathIn(BaseModel):
+    path: str = Field(min_length=1, examples=["/shop/cart"])
+    slots: int | None = Field(default=None, examples=[2])
+    count: int | None = None
+    permits: int | None = None
+
+
+class JobIn(BaseModel):
+    ticket: str | None = Field(default=None, min_length=1, max_length=200,
+                               examples=["export-1001"])
+    ticket_id: str | None = Field(default=None, min_length=1, max_length=200)
+    paths: list[JobPathIn] | None = Field(default=None, max_length=200)
+    requirements: list[JobPathIn] | None = Field(default=None, max_length=200)
+    entries: list[JobPathIn] | None = Field(default=None, max_length=200)
 
 
 # ----- health ------------------------------------------------------------
@@ -320,6 +344,137 @@ def list_backends() -> list[dict]:
 def backend_status(backend_id: str) -> dict:
     with read_tx() as conn:
         return services.backend_status(conn, backend_id)
+
+
+# ----- export jobs: queue submission, permits and capacity ----------------
+
+@app.post("/jobs", status_code=201, tags=["jobs"])
+def submit_job(body: JobIn, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Submit (or idempotently retry) one team ticket for export-job slots.
+
+    The router only issues start permits; it never runs the job nor calls a
+    backend.  A ticket is unique within its team: the same ticket with the
+    same content is an idempotent retry, different content is rejected.
+    """
+    ticket = body.ticket if body.ticket is not None else body.ticket_id
+    if not ticket:
+        raise ServiceError(422, "invalid_ticket", "ticket is required")
+    raw_paths = body.paths or body.requirements or body.entries or []
+    requirements = []
+    for p in raw_paths:
+        slots = p.slots if p.slots is not None else (
+            p.count if p.count is not None else p.permits)
+        if slots is None:
+            raise ServiceError(
+                422, "invalid_slots", f"slots for {p.path} is required")
+        requirements.append((p.path, slots))
+    with write_tx() as conn:
+        job = services.submit_job(conn, actor, ticket, requirements)
+    return job
+
+
+@app.get("/jobs", tags=["jobs"])
+def list_jobs(
+    team_id: int | None = None,
+    status: str | None = None,
+    actor: Actor = Depends(actor_dependency),
+) -> list[dict]:
+    """A team lists its own tickets; the admin sees every team's tickets
+    (optionally filtered by ``team_id`` and ``status``)."""
+    with read_tx() as conn:
+        return services.list_jobs(conn, actor, team_id=team_id, status=status)
+
+
+@app.get("/jobs/{job_id}", tags=["jobs"])
+def job_detail(job_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    with read_tx() as conn:
+        return services.job_detail(conn, actor, job_id)
+
+
+@app.post("/jobs/{job_id}/withdraw", tags=["jobs"])
+@app.post("/jobs/{job_id}/cancel", tags=["jobs"])
+def withdraw_job(job_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Withdraw a not-yet-started ticket (started jobs must be finished)."""
+    with write_tx() as conn:
+        return services.withdraw_job(conn, actor, job_id)
+
+
+@app.post("/jobs/{job_id}/finish", tags=["jobs"])
+@app.post("/jobs/{job_id}/complete", tags=["jobs"])
+def finish_job(job_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    """Confirm a started job is over and return its slots exactly once."""
+    with write_tx() as conn:
+        return services.finish_job(conn, actor, job_id)
+
+
+@app.get("/jobs/{job_id}/permit", tags=["jobs"])
+def job_permit(job_id: int, actor: Actor = Depends(actor_dependency)) -> dict:
+    """The fixed permit (paths, backends, slots) of a started job."""
+    with read_tx() as conn:
+        job = services.job_detail(conn, actor, job_id)
+    if job["permit"] is None:
+        raise ServiceError(
+            409, "job_not_started", "job has no start permit (yet)")
+    return job["permit"]
+
+
+@app.get("/teams/{team_id}/jobs", tags=["jobs"])
+def team_jobs(
+    team_id: int,
+    status: str | None = None,
+    actor: Actor = Depends(actor_dependency),
+) -> list[dict]:
+    """The given team's tickets (the admin, or the team itself)."""
+    if not actor.is_admin and actor.team_id != team_id:
+        raise ServiceError(404, "team_not_found", f"team {team_id} does not exist")
+    with read_tx() as conn:
+        return services.list_jobs(conn, actor, team_id=team_id, status=status)
+
+
+@app.put("/backends/{backend_id}/capacity", tags=["jobs"])
+@app.post("/backends/{backend_id}/capacity", tags=["jobs"])
+@app.post("/backends/capacity", tags=["jobs"])
+@app.put("/capacity", tags=["jobs"])
+@app.post("/capacity", tags=["jobs"])
+@app.put("/capacities/{backend_id}", tags=["jobs"])
+@app.post("/capacities/{backend_id}", tags=["jobs"])
+def set_backend_capacity(
+    backend_id: str | None = None,
+    body: CapacityIn | None = None,
+    actor: Actor = Depends(actor_dependency),
+) -> dict:
+    """Set a backend's processing-slot total (admin only).
+
+    The total can never drop below the slots already held by started,
+    unfinished jobs.  A backend without a registered total issues no
+    permits at all.
+    """
+    if body is None:
+        raise ServiceError(422, "invalid_capacity", "request body is required")
+    target = body.backend_id if backend_id is None else backend_id
+    if not target:
+        raise ServiceError(422, "invalid_backend", "backend_id is required")
+    slots = body.slots
+    if slots is None:
+        slots = body.total_slots if body.total_slots is not None else body.capacity
+    if slots is None:
+        raise ServiceError(422, "invalid_capacity", "slots is required")
+    with write_tx() as conn:
+        return services.set_backend_capacity(conn, actor, target, slots)
+
+
+@app.get("/backends/capacity", tags=["jobs"])
+@app.get("/capacities", tags=["jobs"])
+def list_backend_capacities() -> list[dict]:
+    with read_tx() as conn:
+        return services.list_backend_capacities(conn)
+
+
+@app.get("/backends/{backend_id}/capacity", tags=["jobs"])
+@app.get("/capacities/{backend_id}", tags=["jobs"])
+def backend_capacity_detail(backend_id: str) -> dict:
+    with read_tx() as conn:
+        return services.backend_capacity_detail(conn, backend_id)
 
 
 # ----- trials: cross-path gray release (origin-only) ----------------------
